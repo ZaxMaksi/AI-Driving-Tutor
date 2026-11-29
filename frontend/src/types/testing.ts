@@ -11,6 +11,9 @@ export interface UserAnswerItem {
   is_correct: boolean;
   time_spent_seconds: number;
   answered_at: string;
+  session_status?: SessionStatus;
+  session_is_passed?: boolean;
+  session_incorrect_count?: number;
 }
 
 export interface TestSessionListItem {
@@ -43,6 +46,7 @@ export interface TestSessionDetail {
   completed_at?: string;
   duration_seconds?: number;
   user_answers: UserAnswerItem[];
+  questions?: Question[];
 }
 
 export interface StartSessionPayload {

@@ -125,3 +125,34 @@ class UserAnswer(models.Model):
     def __str__(self):
         status = "✓" if self.is_correct else "✗"
         return f"Відповідь #{self.id} [{status}] на Питання #{self.question_id}"
+
+
+class SessionQuestion(models.Model):
+    """Фіксований список та порядок питань, згенерованих для конкретної сесії."""
+
+    session = models.ForeignKey(
+        TestSession,
+        on_delete=models.CASCADE,
+        related_name="session_questions",
+        verbose_name="Сесія тестування",
+    )
+    question = models.ForeignKey(
+        "questions.Question",
+        on_delete=models.CASCADE,
+        related_name="session_questions",
+        verbose_name="Питання",
+    )
+    order = models.PositiveSmallIntegerField(
+        default=0,
+        verbose_name="Порядковий номер питання в тесті",
+    )
+
+    class Meta:
+        verbose_name = "Питання сесії"
+        verbose_name_plural = "Питання сесії"
+        ordering = ["order", "id"]
+        unique_together = [("session", "question")]
+
+    def __str__(self):
+        return f"Сесія #{self.session_id} - Питання #{self.question_id} (№{self.order + 1})"
+

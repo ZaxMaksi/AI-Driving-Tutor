@@ -6,6 +6,7 @@ interface QuestionViewProps {
   selectedOptionId: number | null;
   onSelectOption: (optionId: number) => void;
   isSubmitting?: boolean;
+  isAnswered?: boolean;
 }
 
 export const QuestionView: React.FC<QuestionViewProps> = ({
@@ -13,6 +14,7 @@ export const QuestionView: React.FC<QuestionViewProps> = ({
   selectedOptionId,
   onSelectOption,
   isSubmitting = false,
+  isAnswered = false,
 }) => {
   const mainImage = question.images && question.images.length > 0 ? question.images[0] : null;
   const optionsList: AnswerOption[] = question.answers || [];
@@ -46,6 +48,12 @@ export const QuestionView: React.FC<QuestionViewProps> = ({
             <span className="text-xs font-semibold px-2 py-0.5 rounded bg-purple-50 text-purple-700 flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-purple-500 animate-pulse" />
               ШІ-питання
+            </span>
+          )}
+          {isAnswered && (
+            <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 flex items-center gap-1.5 border border-slate-200">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+              Відповідь збережено
             </span>
           )}
         </div>
@@ -83,13 +91,17 @@ export const QuestionView: React.FC<QuestionViewProps> = ({
             <button
               key={option.id}
               type="button"
-              disabled={isSubmitting}
+              disabled={isSubmitting || isAnswered}
               onClick={() => onSelectOption(option.id)}
-              className={`w-full text-left p-4 rounded-2xl border transition-all flex items-start gap-4 cursor-pointer ${
+              className={`w-full text-left p-4 rounded-2xl border transition-all flex items-start gap-4 ${
+                isAnswered ? 'cursor-default' : 'cursor-pointer'
+              } ${
                 isSelected
                   ? 'border-blue-600 bg-blue-50/70 ring-2 ring-blue-600/20'
                   : 'border-slate-200 hover:border-slate-300 hover:bg-slate-50/60 bg-white'
-              } ${isSubmitting ? 'opacity-60 cursor-not-allowed' : ''}`}
+              } ${isSubmitting ? 'opacity-60 cursor-not-allowed' : ''} ${
+                isAnswered && !isSelected ? 'opacity-70 bg-slate-50/50' : ''
+              }`}
             >
               <div
                 className={`w-7 h-7 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 transition-colors ${

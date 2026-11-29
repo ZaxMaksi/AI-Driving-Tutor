@@ -53,6 +53,11 @@ class UserAnswerSerializer(serializers.ModelSerializer):
     selected_option_text = serializers.CharField(
         source="selected_option.text", read_only=True
     )
+    session_status = serializers.CharField(source="session.status", read_only=True)
+    session_is_passed = serializers.BooleanField(source="session.is_passed", read_only=True)
+    session_incorrect_count = serializers.IntegerField(
+        source="session.incorrect_answers_count", read_only=True
+    )
 
     class Meta:
         model = UserAnswer
@@ -64,6 +69,9 @@ class UserAnswerSerializer(serializers.ModelSerializer):
             "is_correct",
             "time_spent_seconds",
             "answered_at",
+            "session_status",
+            "session_is_passed",
+            "session_incorrect_count",
         )
 
 
@@ -99,6 +107,7 @@ class TestSessionDetailSerializer(serializers.ModelSerializer):
     user_answers = UserAnswerSerializer(many=True, read_only=True)
     section_title = serializers.CharField(source="section.title", read_only=True)
     mode_display = serializers.CharField(source="get_mode_display", read_only=True)
+    questions = serializers.SerializerMethodField()
 
     class Meta:
         model = TestSession
@@ -116,4 +125,18 @@ class TestSessionDetailSerializer(serializers.ModelSerializer):
             "completed_at",
             "duration_seconds",
             "user_answers",
+            "questions",
         )
+
+    def get_questions(self, obj):
+        sq_qs = (
+            obj.session_questions.select_related("question__section")
+            .prefetch_related(
+                "question__answers",
+                "question__images",
+                "question__rule_points",
+            )
+            .order_by("order", "id")
+        )
+        questions = [sq.question for sq in sq_qs]
+        return QuestionDetailSerializer(questions, many=True).data

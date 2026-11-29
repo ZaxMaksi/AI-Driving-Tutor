@@ -89,6 +89,10 @@ class TestSessionDetailView(generics.RetrieveAPIView):
                 "user_answers__question",
                 "user_answers__selected_option",
                 "user_answers__question__answers",
+                "session_questions__question__section",
+                "session_questions__question__answers",
+                "session_questions__question__images",
+                "session_questions__question__rule_points",
             )
         )
 

@@ -249,3 +249,76 @@ class TestingModuleTests(APITestCase):
             )
         TestSessionService.finish_session(session_fail)
         self.assertFalse(session_fail.is_passed)
+
+    def test_exam_sessions_have_diverse_randomized_questions_and_session_questions(self):
+        # Create additional sections and questions
+        for sec_num in [2, 8, 10, 16, 33, 34]:
+            sec = RuleSection.objects.create(document=self.doc, number=sec_num, title=f"Розділ {sec_num}")
+            for j in range(1, 4):
+                q = Question.objects.create(
+                    text=f"Питання розділу {sec_num} #{j}",
+                    section=sec,
+                    question_type=Question.QuestionType.OFFICIAL,
+                    ai_status=Question.AIStatus.APPROVED,
+                )
+                AnswerOption.objects.create(question=q, text="Опція 1", is_correct=True, order=1)
+                AnswerOption.objects.create(question=q, text="Опція 2", is_correct=False, order=2)
+
+        self.client.force_authenticate(user=self.user)
+        resp1 = self.client.post(self.start_url, {"mode": TestSession.Mode.EXAM, "question_count": 10})
+        self.assertEqual(resp1.status_code, status.HTTP_201_CREATED)
+        q_ids_1 = [q["id"] for q in resp1.data["questions"]]
+        self.assertEqual(len(q_ids_1), 10)
+
+        resp2 = self.client.post(self.start_url, {"mode": TestSession.Mode.EXAM, "question_count": 10})
+        self.assertEqual(resp2.status_code, status.HTTP_201_CREATED)
+        q_ids_2 = [q["id"] for q in resp2.data["questions"]]
+        self.assertEqual(len(q_ids_2), 10)
+
+        # Session questions are saved in DB
+        s1 = TestSession.objects.get(id=resp1.data["id"])
+        self.assertEqual(s1.session_questions.count(), 10)
+        # Questions in session cover multiple sections
+        sec_ids = set(sq.question.section_id for sq in s1.session_questions.all())
+        self.assertGreater(len(sec_ids), 3)
+
+    def test_cannot_change_already_submitted_answer(self):
+        self.client.force_authenticate(user=self.user)
+        session = TestSession.objects.create(
+            user=self.user,
+            mode=TestSession.Mode.EXAM,
+            total_questions=20,
+        )
+        q = self.questions[0]
+        opt_c = q.answers.get(is_correct=True)
+        opt_w = q.answers.get(is_correct=False)
+        answer_url = reverse("testing:submit-answer", kwargs={"pk": session.id})
+
+        # Перша відповідь приймається
+        resp1 = self.client.post(answer_url, {"question_id": q.id, "selected_option_id": opt_w.id})
+        self.assertEqual(resp1.status_code, status.HTTP_200_OK)
+
+        # Спроба змінити відповідь на інший варіант викликає помилку
+        resp2 = self.client.post(answer_url, {"question_id": q.id, "selected_option_id": opt_c.id})
+        self.assertEqual(resp2.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_exam_terminates_early_on_third_mistake(self):
+        self.client.force_authenticate(user=self.user)
+        session = TestSession.objects.create(
+            user=self.user,
+            mode=TestSession.Mode.EXAM,
+            total_questions=20,
+        )
+        answer_url = reverse("testing:submit-answer", kwargs={"pk": session.id})
+
+        # Робимо 3 помилки на трьох різних питаннях
+        for i in range(3):
+            q = self.questions[i]
+            opt_w = q.answers.get(is_correct=False)
+            resp = self.client.post(answer_url, {"question_id": q.id, "selected_option_id": opt_w.id})
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+        session.refresh_from_db()
+        self.assertEqual(session.incorrect_answers_count, 3)
+        self.assertEqual(session.status, TestSession.Status.COMPLETED)
+        self.assertFalse(session.is_passed)

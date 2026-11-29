@@ -72,30 +72,36 @@ export const TestSessionPage: React.FC = () => {
         setAnsweredQuestionIds(answeredIds);
         setAnswerResultsMap(initialResults);
 
-        // Fetch questions based on session mode
-        let filterParams: { section_number?: number; question_type?: 'official' | 'ai_generated' } = {};
-
-        if (sessionData.mode === 'by_topic' && sessionData.section_title) {
-          // Find section number by matching title or getting sections
-          const sections = await trafficRulesApi.getSections();
-          const matchedSection = sections.find((s) => s.title === sessionData.section_title);
-          if (matchedSection) {
-            filterParams.section_number = matchedSection.number;
+        // If session already contains pre-generated questions (randomized from all sections)
+        if (sessionData.questions && sessionData.questions.length > 0) {
+          if (isMounted) {
+            setQuestions(sessionData.questions);
           }
-        } else if (sessionData.mode === 'ai_training') {
-          filterParams.question_type = 'ai_generated';
-        }
+        } else {
+          // Fallback: Fetch questions based on session mode if not attached directly
+          let filterParams: { section_number?: number; question_type?: 'official' | 'ai_generated' } = {};
 
-        const qListResponse = await questionsApi.getQuestions(filterParams);
-        const candidateQuestions = qListResponse.results.slice(0, sessionData.total_questions || 20);
+          if (sessionData.mode === 'by_topic' && sessionData.section_title) {
+            const sections = await trafficRulesApi.getSections();
+            const matchedSection = sections.find((s) => s.title === sessionData.section_title);
+            if (matchedSection) {
+              filterParams.section_number = matchedSection.number;
+            }
+          } else if (sessionData.mode === 'ai_training') {
+            filterParams.question_type = 'ai_generated';
+          }
 
-        // Fetch full question detail with answers for each candidate question
-        const fullQuestions = await Promise.all(
-          candidateQuestions.map((q) => questionsApi.getQuestionDetail(q.id))
-        );
+          const qListResponse = await questionsApi.getQuestions(filterParams);
+          const candidateQuestions = qListResponse.results.slice(0, sessionData.total_questions || 20);
 
-        if (isMounted) {
-          setQuestions(fullQuestions);
+          // Fetch full question detail with answers for each candidate question
+          const fullQuestions = await Promise.all(
+            candidateQuestions.map((q) => questionsApi.getQuestionDetail(q.id))
+          );
+
+          if (isMounted) {
+            setQuestions(fullQuestions);
+          }
         }
       } catch (err) {
         console.error('Error loading session or questions:', err);
@@ -138,9 +144,14 @@ export const TestSessionPage: React.FC = () => {
   }, [session?.mode]);
 
   const currentQuestion: Question | undefined = questions[currentIndex];
+  const isCurrentQuestionAnswered = currentQuestion !== undefined && answeredQuestionIds.has(currentQuestion.id);
 
   const handleSelectOption = (optionId: number) => {
     if (!currentQuestion) return;
+    // Відповідь на питання дається лише один раз без можливості виправлення
+    if (answeredQuestionIds.has(currentQuestion.id)) {
+      return;
+    }
     const nextMap = new Map(answersMap);
     nextMap.set(currentQuestion.id, optionId);
     setAnswersMap(nextMap);
@@ -148,6 +159,17 @@ export const TestSessionPage: React.FC = () => {
 
   const handleSaveAndNext = async () => {
     if (!currentQuestion) return;
+
+    // Якщо це питання вже було відповідено раніше, просто переходимо далі
+    if (answeredQuestionIds.has(currentQuestion.id)) {
+      if (currentIndex < questions.length - 1) {
+        setCurrentIndex((prev) => prev + 1);
+      } else {
+        handleFinishSession();
+      }
+      return;
+    }
+
     const selectedOptionId = answersMap.get(currentQuestion.id);
 
     if (selectedOptionId) {
@@ -159,12 +181,30 @@ export const TestSessionPage: React.FC = () => {
           time_spent_seconds: 5,
         });
 
-        setAnsweredQuestionIds((prev) => new Set(prev).add(currentQuestion.id));
-        setAnswerResultsMap((prev) => {
-          const next = new Map(prev);
-          next.set(currentQuestion.id, submitResult.is_correct);
-          return next;
-        });
+        const nextAnswered = new Set(answeredQuestionIds).add(currentQuestion.id);
+        setAnsweredQuestionIds(nextAnswered);
+
+        const nextResults = new Map(answerResultsMap);
+        nextResults.set(currentQuestion.id, submitResult.is_correct);
+        setAnswerResultsMap(nextResults);
+
+        const currentMistakes = Array.from(nextResults.values()).filter((isCorr) => isCorr === false).length;
+
+        // Миттєве завершення при 3 помилках або завершення бекендом
+        if (
+          (session?.mode === 'exam' &&
+            (currentMistakes >= 3 || (submitResult.session_incorrect_count ?? 0) >= 3)) ||
+          submitResult.session_status === 'completed'
+        ) {
+          navigate(`/testing/results/${sessionId}`, { replace: true });
+          return;
+        }
+
+        // Якщо всі питання тесту відповідено
+        if (nextAnswered.size >= questions.length) {
+          handleFinishSession();
+          return;
+        }
       } catch (err) {
         console.error('Failed to submit answer:', err);
       } finally {
@@ -290,6 +330,7 @@ export const TestSessionPage: React.FC = () => {
           selectedOptionId={answersMap.get(currentQuestion.id) || null}
           onSelectOption={handleSelectOption}
           isSubmitting={submitting}
+          isAnswered={isCurrentQuestionAnswered}
         />
       )}
 
@@ -307,11 +348,23 @@ export const TestSessionPage: React.FC = () => {
 
         <button
           type="button"
-          disabled={submitting}
+          disabled={submitting || (!isCurrentQuestionAnswered && !answersMap.get(currentQuestion?.id || 0))}
           onClick={handleSaveAndNext}
-          className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold shadow-md shadow-blue-500/20 transition cursor-pointer disabled:opacity-60"
+          className={`inline-flex items-center gap-2 px-6 py-3 rounded-xl text-white text-sm font-bold shadow-md transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+            isCurrentQuestionAnswered
+              ? 'bg-slate-700 hover:bg-slate-800 shadow-slate-500/20'
+              : 'bg-blue-600 hover:bg-blue-700 shadow-blue-500/20'
+          }`}
         >
-          <span>{isLastQuestion ? 'Зберегти відповідь' : 'Зберегти та далі'}</span>
+          <span>
+            {isCurrentQuestionAnswered
+              ? isLastQuestion
+                ? 'Переглянути результат'
+                : 'Наступне питання'
+              : isLastQuestion
+              ? 'Зберегти та завершити'
+              : 'Зберегти та далі'}
+          </span>
           {!isLastQuestion && <ArrowRight className="w-4 h-4" />}
         </button>
       </div>
