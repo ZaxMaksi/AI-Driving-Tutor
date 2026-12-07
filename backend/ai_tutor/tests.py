@@ -423,3 +423,51 @@ class AITutorAndRAGTests(APITestCase):
         self.assertTrue(res_16.sufficient)
         self.assertIn("16.12", res_16.cited_codes)
         self.assertNotIn("12.4", res_16.cited_codes)
+
+    @override_settings(
+        AI_PROVIDER_MODE="gemini",
+        GEMINI_API_KEY="fake-test-key",
+        GEMINI_MODEL="gemini-3.5-flash-lite",
+        GEMINI_FALLBACK_MODELS=["gemini-3.5-flash"],
+        AI_MAX_RETRIES=1,
+    )
+    @patch("ai_tutor.providers.time.sleep")
+    @patch("ai_tutor.providers.get_gemini_client")
+    def test_gemini_503_high_demand_triggers_model_fallback(self, mock_client_func, _mock_sleep):
+        from google.genai.errors import ServerError
+
+        self.client.force_authenticate(user=self.user)
+        mock_client = MagicMock()
+        mock_client_func.return_value = mock_client
+
+        ok_response = self._mock_gemini_response(
+            "Згідно з п. 12.4 у населених пунктах швидкість до 50 км/год."
+        )
+
+        def _side_effect(*, model, **kwargs):
+            if model == "gemini-3.5-flash-lite":
+                raise ServerError(
+                    503,
+                    {
+                        "error": {
+                            "code": 503,
+                            "message": "This model is currently experiencing high demand.",
+                            "status": "UNAVAILABLE",
+                        }
+                    },
+                )
+            return ok_response
+
+        mock_client.models.generate_content.side_effect = _side_effect
+
+        resp = self.client.post(
+            reverse("ai_tutor:consult"),
+            {"query": "Яка швидкість у населених пунктах?"},
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertIn("12.4", resp.data["citations"])
+        log = AIGenerationLog.objects.filter(
+            request_type=AIGenerationLog.RequestType.CONSULTATION,
+            is_successful=True,
+        ).latest("created_at")
+        self.assertEqual(log.model_name, "gemini-3.5-flash")

@@ -59,24 +59,11 @@ def _l2_normalize(vec: list[float]) -> list[float]:
 
 
 def _is_transient_error(exc: Exception) -> bool:
-    """Визначає, чи є помилка тимчасовою (вартою обмеженого retry)."""
+    """Визначає, чи є помилка тимчасовою (вартою обмеженого retry або fallback на іншу модель)."""
     if isinstance(exc, (AITimeoutError, FuturesTimeoutError, TimeoutError, ConnectionError, OSError)):
         return True
+    type_name = type(exc).__name__.lower()
     msg = str(exc).lower()
-    transient_markers = (
-        "timeout",
-        "timed out",
-        "temporarily unavailable",
-        "connection reset",
-        "connection aborted",
-        "503",
-        "502",
-        "504",
-        "429",
-        "resource_exhausted",
-        "rate limit",
-        "unavailable",
-    )
     non_retryable_markers = (
         "api_key_invalid",
         "invalid api key",
@@ -89,6 +76,25 @@ def _is_transient_error(exc: Exception) -> bool:
     )
     if any(m in msg for m in non_retryable_markers):
         return False
+    if type_name == "servererror":
+        return True
+    transient_markers = (
+        "timeout",
+        "timed out",
+        "temporarily unavailable",
+        "connection reset",
+        "connection aborted",
+        "500",
+        "502",
+        "503",
+        "504",
+        "429",
+        "resource_exhausted",
+        "rate limit",
+        "unavailable",
+        "overloaded",
+        "high demand",
+    )
     return any(m in msg for m in transient_markers)
 
 
@@ -107,6 +113,9 @@ def _classify_provider_error(exc: Exception) -> Exception:
         return exc
     if isinstance(exc, (FuturesTimeoutError, TimeoutError)):
         return AITimeoutError()
+    if isinstance(exc, (ConnectionError, OSError)):
+        return AIProviderUnavailableError("Зовнішній сервіс ШІ тимчасово недоступний.")
+    type_name = type(exc).__name__.lower()
     msg = str(exc).lower()
     if "429" in msg or "resource_exhausted" in msg or "quota" in msg or "rate" in msg:
         return AIRateLimitError("Перевищено квоту або частоту запитів до зовнішнього AI-провайдера.")
@@ -114,6 +123,16 @@ def _classify_provider_error(exc: Exception) -> Exception:
         return AITimeoutError()
     if "safety" in msg or "blocked" in msg:
         return AISafetyBlockedError()
+    if (
+        type_name == "servererror"
+        or "503" in msg
+        or "502" in msg
+        or "504" in msg
+        or "unavailable" in msg
+        or "high demand" in msg
+        or "overloaded" in msg
+    ):
+        return AIProviderUnavailableError("Зовнішній сервіс ШІ тимчасово перевантажений або недоступний.")
     logger.warning("Unclassified provider exception (%s): %s", type(exc).__name__, str(exc)[:300])
     return AIProviderUnavailableError("Зовнішній сервіс ШІ тимчасово недоступний.")
 
@@ -198,17 +217,23 @@ class BaseEmbeddingProvider(ABC):
 
 
 class GeminiAIProvider(BaseAIProvider):
-    """Реальний провайдер Google Gemini через google-genai SDK."""
+    """Реальний провайдер Google Gemini через google-genai SDK з fallback між моделями."""
 
     provider_name = "gemini"
     is_mock = False
 
-    def __init__(self, model_name: str | None = None):
-        self.model_name = model_name or getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
+    def __init__(self, model_name: str | None = None, fallback_models: list[str] | None = None):
+        self.model_name = model_name or getattr(settings, "GEMINI_MODEL", "gemini-3.5-flash-lite")
+        configured_fallbacks = (
+            fallback_models
+            if fallback_models is not None
+            else getattr(settings, "GEMINI_FALLBACK_MODELS", ["gemini-3.5-flash", "gemini-3.6-flash"])
+        )
+        self.fallback_models = [m for m in configured_fallbacks if m and m != self.model_name]
         self.timeout_seconds = float(getattr(settings, "AI_TIMEOUT_SECONDS", 30.0))
         self.max_retries = int(getattr(settings, "AI_MAX_RETRIES", 2))
 
-    def _extract_result(self, response: Any) -> AIResult:
+    def _extract_result(self, response: Any, model_name: str | None = None) -> AIResult:
         if response is None:
             raise AIInvalidResponseError("Модель повернула порожній об'єкт відповіді.", log_status="empty_response")
 
@@ -243,11 +268,45 @@ class GeminiAIProvider(BaseAIProvider):
             text=str(text).strip(),
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
-            model_name=self.model_name,
+            model_name=model_name or self.model_name,
             provider=self.provider_name,
             is_mock=False,
             finish_reason=finish_reason,
         )
+
+    def _call_with_fallback(self, build_call_fn, *, allow_retry: bool) -> AIResult:
+        """
+        Виконує виклик основної моделі, а при її перевантаженні (503/429/timeout)
+        автоматично перемикається на резервні моделі зі списку GEMINI_FALLBACK_MODELS.
+        """
+        candidate_models = [self.model_name, *self.fallback_models]
+        last_exc: Exception | None = None
+
+        for idx, candidate in enumerate(candidate_models):
+            is_primary = idx == 0
+            retries = (min(self.max_retries, 1) if self.fallback_models else self.max_retries) if is_primary else 0
+            try:
+                response = _execute_with_timeout_and_retries(
+                    lambda m=candidate: build_call_fn(m),
+                    timeout_seconds=self.timeout_seconds,
+                    max_retries=retries,
+                    allow_retry=allow_retry and is_primary,
+                )
+                return self._extract_result(response, model_name=candidate)
+            except (AIProviderUnavailableError, AITimeoutError, AIRateLimitError) as exc:
+                last_exc = exc
+                if idx < len(candidate_models) - 1:
+                    logger.warning(
+                        "Gemini model '%s' failed (%s); falling back to '%s'.",
+                        candidate,
+                        type(exc).__name__,
+                        candidate_models[idx + 1],
+                    )
+                    continue
+                raise
+
+        assert last_exc is not None
+        raise last_exc
 
     def generate_text(
         self,
@@ -257,10 +316,10 @@ class GeminiAIProvider(BaseAIProvider):
         temperature: float = 0.3,
         max_output_tokens: int = 1200,
     ) -> AIResult:
-        def _call():
+        def _build_call(model_name: str):
             client = get_gemini_client()
             return client.models.generate_content(
-                model=self.model_name,
+                model=model_name,
                 contents=prompt,
                 config={
                     "system_instruction": system_instruction,
@@ -273,13 +332,7 @@ class GeminiAIProvider(BaseAIProvider):
                 },
             )
 
-        response = _execute_with_timeout_and_retries(
-            _call,
-            timeout_seconds=self.timeout_seconds,
-            max_retries=self.max_retries,
-            allow_retry=True,
-        )
-        return self._extract_result(response)
+        return self._call_with_fallback(_build_call, allow_retry=True)
 
     def generate_structured(
         self,
@@ -290,10 +343,10 @@ class GeminiAIProvider(BaseAIProvider):
         temperature: float = 0.2,
         allow_retry: bool = False,
     ) -> AIResult:
-        def _call():
+        def _build_call(model_name: str):
             client = get_gemini_client()
             return client.models.generate_content(
-                model=self.model_name,
+                model=model_name,
                 contents=prompt,
                 config={
                     "system_instruction": system_instruction,
@@ -307,13 +360,7 @@ class GeminiAIProvider(BaseAIProvider):
                 },
             )
 
-        response = _execute_with_timeout_and_retries(
-            _call,
-            timeout_seconds=self.timeout_seconds,
-            max_retries=self.max_retries,
-            allow_retry=allow_retry,
-        )
-        return self._extract_result(response)
+        return self._call_with_fallback(_build_call, allow_retry=allow_retry)
 
 
 class GeminiEmbeddingProvider(BaseEmbeddingProvider):
