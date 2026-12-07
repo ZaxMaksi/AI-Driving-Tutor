@@ -322,3 +322,50 @@ class TestingModuleTests(APITestCase):
         self.assertEqual(session.incorrect_answers_count, 3)
         self.assertEqual(session.status, TestSession.Status.COMPLETED)
         self.assertFalse(session.is_passed)
+
+    def test_exam_in_progress_hides_explanation_and_correct_option_flags(self):
+        from testing.models import SessionQuestion
+
+        self.client.force_authenticate(user=self.user)
+        q1 = self.questions[0]
+        q1.explanation = "Секретне нормативне пояснення, приховане під час іспиту."
+        q1.save()
+
+        exam = TestSession.objects.create(
+            user=self.user,
+            mode=TestSession.Mode.EXAM,
+            total_questions=2,
+            status=TestSession.Status.IN_PROGRESS,
+        )
+        SessionQuestion.objects.create(session=exam, question=q1, order=0)
+        SessionQuestion.objects.create(session=exam, question=self.questions[1], order=1)
+
+        wrong_opt = q1.answers.get(is_correct=False)
+        ans_resp = self.client.post(
+            reverse("testing:submit-answer", kwargs={"pk": exam.id}),
+            {"question_id": q1.id, "selected_option_id": wrong_opt.id},
+        )
+        self.assertEqual(ans_resp.status_code, status.HTTP_200_OK)
+        self.assertNotIn("explanation", ans_resp.data["question"])
+        for opt in ans_resp.data["question"]["answers"]:
+            self.assertNotIn("is_correct", opt)
+
+        # Питання поза сформованим білетом сесії відхиляється
+        outside_q = self.questions[2]
+        outside_opt = outside_q.answers.first()
+        outside_resp = self.client.post(
+            reverse("testing:submit-answer", kwargs={"pk": exam.id}),
+            {"question_id": outside_q.id, "selected_option_id": outside_opt.id},
+        )
+        self.assertEqual(outside_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Після завершення сесії розбір і правильні відповіді стають доступними
+        finish_resp = self.client.post(reverse("testing:finish-session", kwargs={"pk": exam.id}))
+        self.assertEqual(finish_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            finish_resp.data["user_answers"][0]["question"]["explanation"],
+            q1.explanation,
+        )
+        self.assertTrue(
+            any("is_correct" in opt for opt in finish_resp.data["user_answers"][0]["question"]["answers"])
+        )

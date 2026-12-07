@@ -1,11 +1,19 @@
+from django.db.models import Q
 from django_filters import rest_framework as django_filters
 from drf_spectacular.utils import extend_schema, OpenApiParameter
-from rest_framework import filters, generics, permissions
+from rest_framework import filters, generics, permissions, status
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from testing.models import TestSession, UserAnswer
 
 from .models import Question
 from .serializers import (
+    ModerationActionSerializer,
     QuestionDetailSerializer,
     QuestionListSerializer,
+    QuestionModerationSerializer,
     QuestionResultSerializer,
 )
 
@@ -93,11 +101,15 @@ class QuestionDetailView(generics.RetrieveAPIView):
     serializer_class = QuestionDetailSerializer
 
     def get_queryset(self):
-        return (
+        qs = (
             Question.objects.filter(is_active=True)
             .select_related("section")
             .prefetch_related("answers", "images", "rule_points")
         )
+        user = getattr(self.request, "user", None)
+        if user and user.is_authenticated and user.is_staff:
+            return qs
+        return qs.filter(ai_status=Question.AIStatus.APPROVED)
 
     @extend_schema(
         summary="Отримати питання для тесту",
@@ -108,9 +120,9 @@ class QuestionDetailView(generics.RetrieveAPIView):
 
 
 class QuestionResultView(generics.RetrieveAPIView):
-    """Отримання повного розбору питання після тесту (з правильним варіантом та нормативним поясненням)."""
+    """Отримання повного розбору питання (закрито під час активного іспиту та до відповіді)."""
 
-    permission_classes = (permissions.AllowAny,)
+    permission_classes = (permissions.IsAuthenticated,)
     serializer_class = QuestionResultSerializer
 
     def get_queryset(self):
@@ -120,9 +132,90 @@ class QuestionResultView(generics.RetrieveAPIView):
             .prefetch_related("answers", "images", "rule_points")
         )
 
+    def get_object(self):
+        obj = super().get_object()
+        user = self.request.user
+
+        # Заборона під час активної екзаменаційної сесії
+        has_active_exam = TestSession.objects.filter(
+            user=user,
+            mode=TestSession.Mode.EXAM,
+            status=TestSession.Status.IN_PROGRESS,
+        ).exists()
+        if has_active_exam:
+            raise PermissionDenied(
+                "Під час активного іспиту перегляд правильних відповідей і пояснень заборонено."
+            )
+
+        if user.is_staff or obj.created_by_id == user.id:
+            return obj
+
+        if obj.ai_status != Question.AIStatus.APPROVED:
+            raise PermissionDenied("Питання очікує модерації.")
+
+        has_answered = UserAnswer.objects.filter(
+            session__user=user,
+            question=obj,
+        ).exists()
+        if not has_answered:
+            raise PermissionDenied(
+                "Розбір питання доступний лише після відповіді на нього в навчальному режимі або завершення тесту."
+            )
+        return obj
+
     @extend_schema(
         summary="Отримати розбір питання",
         description="Повертає питання із зазначенням правильної відповіді та офіційним юридичним поясненням.",
     )
     def get(self, request, *args, **kwargs):
         return super().get(request, *args, **kwargs)
+
+
+class PendingModerationListView(generics.ListAPIView):
+    """Черга модерації ШІ-питань та питань із позначкою ручної перевірки (лише для адміністраторів)."""
+
+    permission_classes = (permissions.IsAdminUser,)
+    serializer_class = QuestionModerationSerializer
+
+    def get_queryset(self):
+        return (
+            Question.objects.filter(
+                Q(question_type=Question.QuestionType.AI_GENERATED, ai_status=Question.AIStatus.PENDING)
+                | Q(link_status=Question.LinkStatus.NEEDS_REVIEW)
+            )
+            .select_related("section")
+            .prefetch_related("answers", "images", "rule_points")
+            .order_by("-created_at")
+        )
+
+
+class ModerateQuestionAPIView(APIView):
+    """Схвалення або відхилення ШІ-згенерованого питання адміністратором."""
+
+    permission_classes = (permissions.IsAdminUser,)
+
+    @extend_schema(
+        summary="Модерувати ШІ-питання",
+        request=ModerationActionSerializer,
+        responses={status.HTTP_200_OK: QuestionModerationSerializer},
+    )
+    def post(self, request, pk, *args, **kwargs):
+        question = generics.get_object_or_404(Question, pk=pk)
+        serializer = ModerationActionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        action = serializer.validated_data["action"]
+        note = serializer.validated_data.get("note", "").strip()
+
+        if action == "approve":
+            question.ai_status = Question.AIStatus.APPROVED
+            question.is_active = True
+        else:
+            question.ai_status = Question.AIStatus.REJECTED
+            question.is_active = False
+
+        if note:
+            question.link_note = note
+        question.save()
+
+        return Response(QuestionModerationSerializer(question).data, status=status.HTTP_200_OK)

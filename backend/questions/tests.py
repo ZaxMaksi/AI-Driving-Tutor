@@ -193,19 +193,72 @@ class QuestionsAPITests(APITestCase):
         for answer in response.data["answers"]:
             self.assertNotIn("is_correct", answer)
 
-    def test_question_result_api_shows_is_correct_and_explanation(self):
-        url = reverse("questions:question-result", kwargs={"pk": self.q1.id})
-        response = self.client.get(url)
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data["explanation"], self.q1.explanation)
+    def test_question_result_api_requires_auth_and_blocks_active_exam(self):
+        from django.contrib.auth import get_user_model
+        from testing.models import SessionQuestion, TestSession, UserAnswer
 
-        # У результатах прапорець is_correct присутній
-        correct_found = False
-        for answer in response.data["answers"]:
-            self.assertIn("is_correct", answer)
-            if answer["is_correct"]:
-                correct_found = True
-        self.assertTrue(correct_found)
+        User = get_user_model()
+        student = User.objects.create_user(email="student_res@example.com", password="StrongPassword123!")
+        staff = User.objects.create_user(email="staff_res@example.com", password="StrongPassword123!", is_staff=True)
+
+        url = reverse("questions:question-result", kwargs={"pk": self.q1.id})
+
+        # 1. Анонімний запит заборонений (401)
+        anon_resp = self.client.get(url)
+        self.assertEqual(anon_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # 2. Авторизований користувач без відповіді на питання не може підглядати результат (403)
+        self.client.force_authenticate(user=student)
+        no_answer_resp = self.client.get(url)
+        self.assertEqual(no_answer_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 3. Під час активного іспиту перегляд результату заблокований (403) навіть для іншого питання
+        exam_session = TestSession.objects.create(
+            user=student, mode=TestSession.Mode.EXAM, status=TestSession.Status.IN_PROGRESS
+        )
+        SessionQuestion.objects.create(session=exam_session, question=self.q1, order=0)
+        UserAnswer.objects.create(
+            session=exam_session, question=self.q1, selected_option=self.opt2, is_correct=False
+        )
+        exam_resp = self.client.get(url)
+        self.assertEqual(exam_resp.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 4. Після завершення іспиту розбір відкривається (200)
+        exam_session.status = TestSession.Status.COMPLETED
+        exam_session.save()
+        ok_resp = self.client.get(url)
+        self.assertEqual(ok_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(ok_resp.data["explanation"], self.q1.explanation)
+        self.assertTrue(any(a["is_correct"] for a in ok_resp.data["answers"]))
+
+        # 5. Персонал (модератор) може переглядати розбір
+        self.client.force_authenticate(user=staff)
+        staff_resp = self.client.get(url)
+        self.assertEqual(staff_resp.status_code, status.HTTP_200_OK)
+
+    def test_moderation_endpoints_require_admin_and_approve_pending_question(self):
+        from django.contrib.auth import get_user_model
+
+        User = get_user_model()
+        student = User.objects.create_user(email="student_mod@example.com", password="StrongPassword123!")
+        admin = User.objects.create_user(email="admin_mod@example.com", password="StrongPassword123!", is_staff=True)
+
+        pending_url = reverse("questions:moderation-pending")
+        review_url = reverse("questions:moderation-review", kwargs={"pk": self.q_pending.id})
+
+        self.client.force_authenticate(user=student)
+        self.assertEqual(self.client.get(pending_url).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.post(review_url, {"action": "approve"}).status_code, status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=admin)
+        list_resp = self.client.get(pending_url)
+        self.assertEqual(list_resp.status_code, status.HTTP_200_OK)
+        self.assertIn(self.q_pending.id, [item["id"] for item in list_resp.data["results"]])
+
+        approve_resp = self.client.post(review_url, {"action": "approve", "note": "Перевірено"})
+        self.assertEqual(approve_resp.status_code, status.HTTP_200_OK)
+        self.q_pending.refresh_from_db()
+        self.assertEqual(self.q_pending.ai_status, Question.AIStatus.APPROVED)
 
 
 class SeedOfficialQuestionsCommandTests(TestCase):

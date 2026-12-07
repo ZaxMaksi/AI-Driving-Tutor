@@ -1,229 +1,521 @@
-import json
+from __future__ import annotations
+
 import logging
+import re
+import time
+
 from django.conf import settings
 from django.db import transaction
-from pydantic import BaseModel, Field
-from rest_framework.exceptions import ValidationError
 
-from ai_tutor.client import get_gemini_client
-from ai_tutor.context_builder import ContextBuilder
+from ai_tutor.context_builder import BuiltContext, ContextBuilder
+from ai_tutor.exceptions import (
+    AIError,
+    AIProviderUnavailableError,
+    AIQuestionValidationError,
+    AIValidationError,
+)
 from ai_tutor.models import AIGenerationLog
 from ai_tutor.prompts import (
     CONSULTATION_PROMPT,
     EXPLAIN_MISTAKE_PROMPT,
     GENERATE_QUESTION_PROMPT,
     SYSTEM_INSTRUCTION,
+    VERIFY_QUESTION_PROMPT,
 )
+from ai_tutor.providers import (
+    AIResult,
+    BaseAIProvider,
+    get_ai_provider,
+)
+from ai_tutor.throttles import AIBudgetGuard
+from ai_tutor.validators import QuestionGenerationValidator, QuestionVerificationSchema
 from questions.models import AnswerOption, Question
 from traffic_rules.models import RulePoint, RuleSection
 
 logger = logging.getLogger(__name__)
 
 
-class GeneratedAnswerOption(BaseModel):
-    text: str = Field(description="Текст варіанта відповіді")
-    is_correct: bool = Field(description="Чи є цей варіант відповіді правильним")
-
-
-class GeneratedQuestionSchema(BaseModel):
-    text: str = Field(description="Текст навчального питання")
-    explanation: str = Field(
-        description="Вичерпне офіційне пояснення правильної відповіді з посиланням на ПДР"
-    )
-    rule_point_number: str = Field(
-        description="Номер пункту ПДР, на якому базується питання (наприклад, '1.10' або '12.4')"
-    )
-    answers: list[GeneratedAnswerOption] = Field(
-        description="Список від 3 до 4 варіантів відповідей, з яких РІВНО один правильний"
-    )
-
-
 class GeminiTutorService:
-    """Сервісний шар взаємодії з моделлю Gemini."""
+    """Сервісний шар взаємодії з AI-провайдером (Gemini або Mock) із суворим RAG-контролем."""
 
     @classmethod
-    def generate_question(cls, section_id, user=None):
-        """Генерація навчального питання зі збереженням у статусі pending."""
-        section = RuleSection.objects.filter(id=section_id).first()
-        if not section:
-            raise ValidationError({"section_id": "Розділ ПДР не знайдено."})
-
-        context = ContextBuilder.get_section_context(section_id)
-        if not context:
-            raise ValidationError("Недостатньо нормативного контексту для генерації.")
-
-        prompt = GENERATE_QUESTION_PROMPT.format(context=context)
-        model_name = getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
-        client = get_gemini_client()
-
+    def _execute_ai_call(
+        cls,
+        *,
+        request_type: str,
+        user,
+        provider: BaseAIProvider,
+        input_context: str,
+        user_query: str,
+        retrieved_points: list,
+        call_fn,
+    ) -> AIResult:
+        """
+        Єдиний внутрішній механізм виклику AI-провайдера з гарантованим аудитом:
+        - вимірює тривалість виклику;
+        - зберігає AIGenerationLog навіть при порожній відповіді, таймауті або винятку;
+        - заповнює prompt_tokens і completion_tokens;
+        - не пропускає секрети у логи чи повідомлення користувачу.
+        """
+        model_name = getattr(provider, "model_name", getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash"))
         log = AIGenerationLog(
-            user=user,
-            request_type=AIGenerationLog.RequestType.QUESTION_GENERATION,
-            model_name=model_name,
-            input_context=context[:2000],
+            user=user if getattr(user, "is_authenticated", False) else None,
+            request_type=request_type,
+            model_name=str(model_name)[:50],
+            provider=getattr(provider, "provider_name", "gemini"),
+            is_mock=bool(getattr(provider, "is_mock", False)),
+            input_context=(input_context or "")[:4000],
+            user_query=(user_query or "")[:1000],
+            retrieved_points=retrieved_points or [],
         )
 
+        started = time.monotonic()
         try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config={
-                    "system_instruction": SYSTEM_INSTRUCTION,
-                    "response_mime_type": "application/json",
-                    "response_schema": GeneratedQuestionSchema,
-                    "temperature": 0.2,
-                },
-            )
-
-            response_json = json.loads(response.text)
-            parsed_data = GeneratedQuestionSchema(**response_json)
-
-            # Валідація отриманих даних
-            correct_answers = [a for a in parsed_data.answers if a.is_correct]
-            if len(correct_answers) != 1:
-                raise ValueError("Модель повернула некоректну кількість правильних відповідей.")
-
-            if len(parsed_data.answers) < 3:
-                raise ValueError("Недостатня кількість варіантів відповідей (потрібно мінімум 3).")
-
-            with transaction.atomic():
-                question = Question.objects.create(
-                    text=parsed_data.text,
-                    explanation=parsed_data.explanation,
-                    section=section,
-                    question_type=Question.QuestionType.AI_GENERATED,
-                    ai_status=Question.AIStatus.PENDING,
-                )
-
-                # Прив'язка знайденого пункту правил
-                p_number = parsed_data.rule_point_number.strip().rstrip(".")
-                rule_point = RulePoint.objects.filter(
-                    section=section, number=p_number
-                ).first()
-                if rule_point:
-                    question.rule_points.add(rule_point)
-
-                for idx, ans in enumerate(parsed_data.answers, start=1):
-                    AnswerOption.objects.create(
-                        question=question,
-                        text=ans.text,
-                        is_correct=ans.is_correct,
-                        order=idx,
-                    )
-
-            log.response_text = response.text
+            result: AIResult = call_fn()
+            log.duration_ms = int((time.monotonic() - started) * 1000)
+            log.prompt_tokens = result.prompt_tokens
+            log.completion_tokens = result.completion_tokens
+            log.model_name = str(result.model_name)[:50]
+            log.provider = result.provider
+            log.is_mock = result.is_mock
+            log.response_text = result.text
             log.is_successful = True
+            log.status = AIGenerationLog.Status.SUCCESS
             log.save()
+            return result
 
-            return question
-
-        except Exception as e:
+        except AIError as exc:
+            log.duration_ms = int((time.monotonic() - started) * 1000)
             log.is_successful = False
-            log.error_message = str(e)
+            log.status = getattr(exc, "log_status", AIGenerationLog.Status.PROVIDER_ERROR)
+            log.error_type = type(exc).__name__
+            log.error_message = str(exc.detail)[:1000]
             log.save()
-            logger.error(f"Помилка генерації питання в Gemini: {e}")
-            raise ValidationError(f"Не вдалося згенерувати питання через ШІ: {e}")
+            logger.warning("AI call %s failed (%s): %s", request_type, log.error_type, log.error_message)
+            raise
+
+        except Exception as exc:
+            log.duration_ms = int((time.monotonic() - started) * 1000)
+            log.is_successful = False
+            log.status = AIGenerationLog.Status.PROVIDER_ERROR
+            log.error_type = type(exc).__name__
+            log.error_message = str(exc)[:1000]
+            log.save()
+            logger.error("Unexpected AI call error in %s (%s)", request_type, log.error_type)
+            raise AIProviderUnavailableError("Не вдалося виконати AI-запит через помилку провайдера.") from exc
+
+    @staticmethod
+    def _record_non_llm_log(
+        *,
+        request_type: str,
+        user,
+        provider: BaseAIProvider,
+        status_code: str,
+        is_successful: bool,
+        input_context: str = "",
+        user_query: str = "",
+        retrieved_points: list | None = None,
+        response_text: str = "",
+        error_type: str = "",
+        error_message: str = "",
+    ) -> None:
+        AIGenerationLog.objects.create(
+            user=user if getattr(user, "is_authenticated", False) else None,
+            request_type=request_type,
+            model_name=str(getattr(provider, "model_name", "rag"))[:50],
+            provider=getattr(provider, "provider_name", "rag"),
+            is_mock=bool(getattr(provider, "is_mock", False)),
+            input_context=(input_context or "")[:4000],
+            user_query=(user_query or "")[:1000],
+            retrieved_points=retrieved_points or [],
+            response_text=response_text,
+            is_successful=is_successful,
+            status=status_code,
+            error_type=error_type,
+            error_message=error_message[:1000],
+        )
+
+    @staticmethod
+    def _validate_cited_points_in_text(text: str, allowed_codes: list[str]) -> list[str]:
+        """Повертає лише підтверджені в БД коди пунктів/норм із контексту чи відповіді."""
+        mentioned = re.findall(r"(?:п\.|пункт\w*)\s*(\d{1,2}\.\d{1,2}(?:\.\d{1,2})?)", text, re.I)
+        db_valid = set(RulePoint.objects.filter(number__in=mentioned, is_active=True).values_list("number", flat=True))
+        combined = list(allowed_codes)
+        for code in mentioned:
+            if code in db_valid and code not in combined:
+                combined.append(code)
+        return combined
 
     @classmethod
-    def explain_mistake(cls, question_id, selected_option_id, user=None):
-        """Формування детального пояснення допущеної помилки."""
-        question = Question.objects.filter(id=question_id).first()
-        if not question:
-            raise ValidationError({"question_id": "Питання не знайдено."})
+    def generate_question(cls, section_id, user=None, provider=None, return_meta: bool = False):
+        """Генерація навчального питання з багаторівневою валідацією та статусом pending."""
+        section = RuleSection.objects.filter(id=section_id).first()
+        if not section:
+            raise AIValidationError({"section_id": "Розділ ПДР не знайдено."})
 
-        selected_option = AnswerOption.objects.filter(id=selected_option_id).first()
+        ai_provider = provider or get_ai_provider()
+        AIBudgetGuard.check_daily_budget(
+            user, AIGenerationLog.RequestType.QUESTION_GENERATION, is_mock=ai_provider.is_mock
+        )
+
+        built_ctx = ContextBuilder.build_generation_context(section_id)
+        if not built_ctx.sufficient or not built_ctx.context_text:
+            raise AIValidationError("Недостатньо нормативного контексту для генерації.")
+
+        # Для розділів 1-32 маємо конкретні RulePoint; для 33-34 генерація за пунктами не застосовується
+        if not built_ctx.valid_point_numbers:
+            raise AIValidationError(
+                "Обраний розділ не містить нумерованих пунктів ПДР для прив'язки тестового питання."
+            )
+
+        valid_points_str = ", ".join(built_ctx.valid_point_numbers)
+        prompt = GENERATE_QUESTION_PROMPT.format(
+            context=built_ctx.context_text,
+            valid_points_list=valid_points_str,
+        )
+
+        from ai_tutor.validators import GeneratedQuestionSchema
+
+        with AIBudgetGuard.guard_concurrency_and_dedup(
+            user=user,
+            action="generate_question",
+            payload_key=str(section_id),
+            dedup_repeat=False,
+        ):
+            ai_result = cls._execute_ai_call(
+                request_type=AIGenerationLog.RequestType.QUESTION_GENERATION,
+                user=user,
+                provider=ai_provider,
+                input_context=built_ctx.context_text,
+                user_query=f"section_id={section_id}",
+                retrieved_points=built_ctx.retrieved_metadata,
+                call_fn=lambda: ai_provider.generate_structured(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    prompt=prompt,
+                    response_schema=GeneratedQuestionSchema,
+                    temperature=0.2,
+                    allow_retry=False,
+                ),
+            )
+
+        try:
+            validated = QuestionGenerationValidator.parse_and_validate(
+                raw_json_text=ai_result.text,
+                section_id=section.id,
+                allowed_point_numbers=built_ctx.valid_point_numbers,
+                context_text=built_ctx.context_text,
+            )
+
+            # Додаткова AI-верифікація відповідності для реального Gemini-провайдера
+            if not ai_result.is_mock:
+                cls._verify_generated_question_with_ai(
+                    ai_provider=ai_provider,
+                    validated=validated,
+                    user=user,
+                )
+        except AIError as exc:
+            # Фіксуємо помилку нормативної валідації в журналі
+            cls._record_non_llm_log(
+                request_type=AIGenerationLog.RequestType.QUESTION_GENERATION,
+                user=user,
+                provider=ai_provider,
+                status_code=AIGenerationLog.Status.VALIDATION_FAILED,
+                is_successful=False,
+                input_context=built_ctx.context_text,
+                user_query=f"section_id={section_id}",
+                retrieved_points=built_ctx.retrieved_metadata,
+                response_text=ai_result.text,
+                error_type=type(exc).__name__,
+                error_message=str(exc.detail),
+            )
+            raise
+
+        with transaction.atomic():
+            question = Question.objects.create(
+                text=validated.parsed.text.strip(),
+                explanation=validated.parsed.explanation.strip(),
+                section=section,
+                question_type=Question.QuestionType.AI_GENERATED,
+                ai_status=Question.AIStatus.PENDING,
+                link_status=Question.LinkStatus.VERIFIED,
+                link_note=f"Підтверджено під час генерації ({ai_result.provider}/{ai_result.model_name}).",
+                rule_references={
+                    "points": [validated.normalized_point_number],
+                    "signs": [],
+                    "markings": [],
+                },
+                created_by=user if getattr(user, "is_authenticated", False) else None,
+            )
+            question.rule_points.add(validated.rule_point)
+
+            for idx, ans in enumerate(validated.parsed.answers, start=1):
+                AnswerOption.objects.create(
+                    question=question,
+                    text=ans.text.strip(),
+                    is_correct=ans.is_correct,
+                    order=idx,
+                )
+
+        if return_meta:
+            return question, ai_result
+        return question
+
+    @classmethod
+    def _verify_generated_question_with_ai(cls, *, ai_provider: BaseAIProvider, validated, user) -> None:
+        """Другий незалежний прохід перевірки питання строго за текстом знайденого пункту ПДР."""
+        correct_ans = next(a.text for a in validated.parsed.answers if a.is_correct)
+        options_text = "\n".join(
+            f"- {a.text} ({'правильний' if a.is_correct else 'неправильний'})"
+            for a in validated.parsed.answers
+        )
+        point_context = f"Пункт {validated.rule_point.number}: {validated.rule_point.text}"
+        verify_prompt = VERIFY_QUESTION_PROMPT.format(
+            context=point_context,
+            question_text=validated.parsed.text,
+            options_text=options_text,
+            correct_answer=correct_ans,
+            rule_point_number=validated.normalized_point_number,
+            explanation=validated.parsed.explanation,
+        )
+        try:
+            ver_res = ai_provider.generate_structured(
+                system_instruction=SYSTEM_INSTRUCTION,
+                prompt=verify_prompt,
+                response_schema=QuestionVerificationSchema,
+                temperature=0.0,
+                allow_retry=True,
+            )
+            import json
+
+            ver_data = QuestionVerificationSchema.model_validate(json.loads(ver_res.text))
+            if not ver_data.is_supported:
+                raise AIQuestionValidationError(
+                    f"Семантична перевірка відхилила питання: {ver_data.reason}"
+                )
+        except AIQuestionValidationError:
+            raise
+        except Exception as exc:
+            logger.warning("Помилка AI-верифікації питання: %s", exc)
+            raise AIQuestionValidationError(
+                "Не вдалося підтвердити відповідність згенерованого питання нормативному пункту ПДР."
+            ) from exc
+
+    @classmethod
+    def explain_mistake(
+        cls,
+        question_id,
+        selected_option_id,
+        user=None,
+        provider=None,
+        embedding_provider=None,
+        return_meta: bool = False,
+    ):
+        """Формування персоналізованого пояснення допущеної помилки з опорою на прив'язані пункти та RAG."""
+        question = (
+            Question.objects.filter(id=question_id)
+            .select_related("section")
+            .prefetch_related("answers", "rule_points")
+            .first()
+        )
+        if not question:
+            raise AIValidationError({"question_id": "Питання не знайдено."})
+
+        selected_option = AnswerOption.objects.filter(id=selected_option_id, question=question).first()
         if not selected_option:
-            raise ValidationError({"selected_option_id": "Варіант не знайдено."})
+            raise AIValidationError(
+                {"selected_option_id": "Варіант відповіді не знайдено або він не належить цьому питанню."}
+            )
+
+        ai_provider = provider or get_ai_provider()
+        AIBudgetGuard.check_daily_budget(
+            user, AIGenerationLog.RequestType.EXPLANATION, is_mock=ai_provider.is_mock
+        )
+
+        built_ctx: BuiltContext = ContextBuilder.build_explanation_context(
+            question, embedding_provider=embedding_provider
+        )
+        if not built_ctx.sufficient or not built_ctx.context_text:
+            msg = (
+                "У доступному корпусі ПДР не вдалося знайти достатньої нормативної підстави "
+                "для пояснення цього питання."
+            )
+            cls._record_non_llm_log(
+                request_type=AIGenerationLog.RequestType.EXPLANATION,
+                user=user,
+                provider=ai_provider,
+                status_code=AIGenerationLog.Status.INSUFFICIENT_CONTEXT,
+                is_successful=True,
+                user_query=question.text,
+                response_text=msg,
+            )
+            if return_meta:
+                return {
+                    "explanation": msg,
+                    "citations": [],
+                    "sufficient_context": False,
+                    "is_mock": ai_provider.is_mock,
+                    "provider": ai_provider.provider_name,
+                    "model_name": getattr(ai_provider, "model_name", ""),
+                }
+            return msg
 
         correct_option = question.answers.filter(is_correct=True).first()
         options_text = "\n".join([f"- {opt.text}" for opt in question.answers.all()])
-        context = ContextBuilder.get_question_context(question)
-
         prompt = EXPLAIN_MISTAKE_PROMPT.format(
             question_text=question.text,
             options_text=options_text,
             user_selected_text=selected_option.text,
             correct_option_text=correct_option.text if correct_option else "Не вказано",
-            context=context,
+            context=built_ctx.context_text,
         )
 
-        model_name = getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
-        client = get_gemini_client()
-
-        log = AIGenerationLog(
+        with AIBudgetGuard.guard_concurrency_and_dedup(
             user=user,
-            request_type=AIGenerationLog.RequestType.EXPLANATION,
-            model_name=model_name,
-            input_context=context[:2000],
-        )
-
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config={
-                    "system_instruction": SYSTEM_INSTRUCTION,
-                    "temperature": 0.3,
-                },
+            action="explain_mistake",
+            payload_key=f"{question_id}:{selected_option_id}",
+            dedup_repeat=False,
+        ):
+            ai_result = cls._execute_ai_call(
+                request_type=AIGenerationLog.RequestType.EXPLANATION,
+                user=user,
+                provider=ai_provider,
+                input_context=built_ctx.context_text,
+                user_query=question.text,
+                retrieved_points=built_ctx.retrieved_metadata,
+                call_fn=lambda: ai_provider.generate_text(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    prompt=prompt,
+                    temperature=0.3,
+                ),
             )
-            explanation_text = response.text
 
-            log.response_text = explanation_text
-            log.is_successful = True
-            log.save()
-
-            return explanation_text
-
-        except Exception as e:
-            log.is_successful = False
-            log.error_message = str(e)
-            log.save()
-            logger.error(f"Помилка генерації пояснення помилки в Gemini: {e}")
-            raise ValidationError(f"Не вдалося згенерувати пояснення: {e}")
+        citations = cls._validate_cited_points_in_text(ai_result.text, built_ctx.cited_codes)
+        if return_meta:
+            return {
+                "explanation": ai_result.text,
+                "citations": citations,
+                "sufficient_context": True,
+                "link_status": question.link_status,
+                "is_mock": ai_result.is_mock,
+                "provider": ai_result.provider,
+                "model_name": ai_result.model_name,
+                "prompt_tokens": ai_result.prompt_tokens,
+                "completion_tokens": ai_result.completion_tokens,
+            }
+        return ai_result.text
 
     @classmethod
-    def consult(cls, user_query, section_id=None, user=None):
-        """Консультація студента з автоінструктором Gemini."""
-        if section_id:
-            context = ContextBuilder.get_section_context(section_id)
-        else:
-            context = "Загальні правила дорожнього руху України."
+    def consult(
+        cls,
+        user_query,
+        section_id=None,
+        user=None,
+        provider=None,
+        embedding_provider=None,
+        return_meta: bool = False,
+    ):
+        """Консультація студента з автоінструктором на базі повноцінного RAG-пошуку по ПДР."""
+        clean_query = (user_query or "").strip()
+        max_len = int(getattr(settings, "AI_MAX_QUERY_LENGTH", 1000))
+        if not clean_query:
+            raise AIValidationError({"query": "Запитання не може бути порожнім."})
+        if len(clean_query) > max_len:
+            raise AIValidationError(
+                {"query": f"Запитання занадто довге (максимум {max_len} символів)."}
+            )
+
+        if section_id is not None and not RuleSection.objects.filter(id=section_id).exists():
+            raise AIValidationError({"section_id": "Обраний розділ ПДР не знайдено."})
+
+        ai_provider = provider or get_ai_provider()
+        AIBudgetGuard.check_daily_budget(
+            user, AIGenerationLog.RequestType.CONSULTATION, is_mock=ai_provider.is_mock
+        )
+
+        built_ctx = ContextBuilder.build_consultation_context(
+            query=clean_query,
+            section_id=section_id,
+            embedding_provider=embedding_provider,
+        )
+
+        if built_ctx.reason == "embedding_error":
+            cls._record_non_llm_log(
+                request_type=AIGenerationLog.RequestType.CONSULTATION,
+                user=user,
+                provider=ai_provider,
+                status_code=AIGenerationLog.Status.PROVIDER_ERROR,
+                is_successful=False,
+                user_query=clean_query,
+                error_type="EmbeddingProviderError",
+                error_message="Помилка сервісу векторного пошуку ПДР.",
+            )
+            raise AIProviderUnavailableError("Сервіс векторного пошуку ПДР тимчасово недоступний.")
+
+        if not built_ctx.sufficient or not built_ctx.context_text:
+            scope_note = "у вибраному розділі ПДР" if section_id else "у доступному корпусі ПДР України"
+            refusal = (
+                f"У {scope_note} не знайдено достатньої нормативної підстави для відповіді на це запитання. "
+                "Будь ласка, уточніть формулювання або перевірте інший розділ ПДР."
+            )
+            cls._record_non_llm_log(
+                request_type=AIGenerationLog.RequestType.CONSULTATION,
+                user=user,
+                provider=ai_provider,
+                status_code=AIGenerationLog.Status.INSUFFICIENT_CONTEXT,
+                is_successful=True,
+                user_query=clean_query,
+                response_text=refusal,
+            )
+            if return_meta:
+                return {
+                    "answer": refusal,
+                    "citations": [],
+                    "sufficient_context": False,
+                    "retrieval_reason": built_ctx.reason,
+                    "is_mock": ai_provider.is_mock,
+                    "provider": ai_provider.provider_name,
+                    "model_name": getattr(ai_provider, "model_name", ""),
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                }
+            return refusal
 
         prompt = CONSULTATION_PROMPT.format(
-            user_query=user_query,
-            context=context,
+            user_query=clean_query,
+            context=built_ctx.context_text,
         )
 
-        model_name = getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
-        client = get_gemini_client()
-
-        log = AIGenerationLog(
+        with AIBudgetGuard.guard_concurrency_and_dedup(
             user=user,
-            request_type=AIGenerationLog.RequestType.CONSULTATION,
-            model_name=model_name,
-            input_context=context[:2000],
-        )
-
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config={
-                    "system_instruction": SYSTEM_INSTRUCTION,
-                    "temperature": 0.4,
-                },
+            action="consult",
+            payload_key=f"{section_id}:{clean_query.lower()}",
+            dedup_repeat=False,
+        ):
+            ai_result = cls._execute_ai_call(
+                request_type=AIGenerationLog.RequestType.CONSULTATION,
+                user=user,
+                provider=ai_provider,
+                input_context=built_ctx.context_text,
+                user_query=clean_query,
+                retrieved_points=built_ctx.retrieved_metadata,
+                call_fn=lambda: ai_provider.generate_text(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    prompt=prompt,
+                    temperature=0.3,
+                ),
             )
-            answer_text = response.text
 
-            log.response_text = answer_text
-            log.is_successful = True
-            log.save()
-
-            return answer_text
-
-        except Exception as e:
-            log.is_successful = False
-            log.error_message = str(e)
-            log.save()
-            logger.error(f"Помилка консультації в Gemini: {e}")
-            raise ValidationError(f"Не вдалося отримати відповідь автоінструктора: {e}")
+        citations = cls._validate_cited_points_in_text(ai_result.text, built_ctx.cited_codes)
+        if return_meta:
+            return {
+                "answer": ai_result.text,
+                "citations": citations,
+                "sufficient_context": True,
+                "retrieval_reason": built_ctx.reason,
+                "is_mock": ai_result.is_mock,
+                "provider": ai_result.provider,
+                "model_name": ai_result.model_name,
+                "prompt_tokens": ai_result.prompt_tokens,
+                "completion_tokens": ai_result.completion_tokens,
+            }
+        return ai_result.text

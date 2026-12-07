@@ -1,6 +1,11 @@
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
-from questions.serializers import QuestionDetailSerializer, QuestionResultSerializer
+from questions.serializers import (
+    QuestionDetailSerializer,
+    QuestionExamSerializer,
+    QuestionResultSerializer,
+)
 from testing.models import TestSession, UserAnswer
 from traffic_rules.models import RuleSection
 
@@ -47,9 +52,9 @@ class SubmitAnswerSerializer(serializers.Serializer):
 
 
 class UserAnswerSerializer(serializers.ModelSerializer):
-    """Серіалізатор наданої відповіді користувача."""
+    """Серіалізатор наданої відповіді користувача (приховує правильні варіанти і пояснення під час активного іспиту)."""
 
-    question = QuestionResultSerializer(read_only=True)
+    question = serializers.SerializerMethodField()
     selected_option_text = serializers.CharField(
         source="selected_option.text", read_only=True
     )
@@ -73,6 +78,15 @@ class UserAnswerSerializer(serializers.ModelSerializer):
             "session_is_passed",
             "session_incorrect_count",
         )
+
+    @extend_schema_field(QuestionResultSerializer)
+    def get_question(self, obj):
+        if (
+            obj.session.mode == TestSession.Mode.EXAM
+            and obj.session.status == TestSession.Status.IN_PROGRESS
+        ):
+            return QuestionExamSerializer(obj.question).data
+        return QuestionResultSerializer(obj.question).data
 
 
 class TestSessionListSerializer(serializers.ModelSerializer):
@@ -128,6 +142,7 @@ class TestSessionDetailSerializer(serializers.ModelSerializer):
             "questions",
         )
 
+    @extend_schema_field(QuestionDetailSerializer(many=True))
     def get_questions(self, obj):
         sq_qs = (
             obj.session_questions.select_related("question__section")
@@ -139,4 +154,6 @@ class TestSessionDetailSerializer(serializers.ModelSerializer):
             .order_by("order", "id")
         )
         questions = [sq.question for sq in sq_qs]
+        if obj.mode == TestSession.Mode.EXAM and obj.status == TestSession.Status.IN_PROGRESS:
+            return QuestionExamSerializer(questions, many=True).data
         return QuestionDetailSerializer(questions, many=True).data

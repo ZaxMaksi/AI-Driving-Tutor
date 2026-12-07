@@ -202,6 +202,10 @@ SPECTACULAR_SETTINGS = {
     "VERSION": "1.0.0",
     "SERVE_INCLUDE_SCHEMA": False,
     "COMPONENT_SPLIT_REQUEST": True,
+    "ENUM_NAME_OVERRIDES": {
+        "AILogStatusEnum": "ai_tutor.models.AIGenerationLog.Status",
+        "TestSessionStatusEnum": "testing.models.TestSession.Status",
+    },
 }
 
 # Simple JWT

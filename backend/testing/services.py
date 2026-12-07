@@ -128,6 +128,10 @@ class TestSessionService:
         if not question:
             raise ValidationError({"question_id": "Питання не знайдено."})
 
+        # Перевірка належності питання до сформованого білета сесії
+        if session.session_questions.exists() and not session.session_questions.filter(question=question).exists():
+            raise ValidationError({"question_id": "Це питання не належить до поточної тестової сесії."})
+
         # Офіційне правило ПДР: відповідь на питання надається лише один раз без можливості виправлення
         if session.user_answers.filter(question=question).exists():
             raise ValidationError("Відповідь на це питання вже надана і не може бути змінена.")
