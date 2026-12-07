@@ -262,10 +262,34 @@ export const TestResultPage: React.FC = () => {
 
               {/* Official Backend Law Explanation */}
               {question.explanation && (
-                <div className="p-3.5 bg-blue-50/70 border border-blue-100 rounded-xl text-xs text-slate-700 space-y-1">
-                  <div className="font-bold text-blue-800 flex items-center gap-1">
+                <div className="p-3.5 bg-blue-50/70 border border-blue-100 rounded-xl text-xs text-slate-700 space-y-1.5">
+                  <div className="font-bold text-blue-800 flex flex-wrap items-center gap-1.5">
                     <BookOpen className="w-3.5 h-3.5" />
                     <span>Нормативне пояснення (ПДР України):</span>
+                    {(question.rule_points_numbers || []).map((pt) => (
+                      <span
+                        key={pt}
+                        className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 font-mono"
+                      >
+                        Пункт {pt}
+                      </span>
+                    ))}
+                    {(question.rule_references?.signs || []).map((s) => (
+                      <span
+                        key={`s-${s}`}
+                        className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-mono"
+                      >
+                        Знак {s}
+                      </span>
+                    ))}
+                    {(question.rule_references?.markings || []).map((m) => (
+                      <span
+                        key={`m-${m}`}
+                        className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 font-mono"
+                      >
+                        Розмітка {m}
+                      </span>
+                    ))}
                   </div>
                   <p className="leading-relaxed">{question.explanation}</p>
                 </div>
@@ -282,6 +306,7 @@ export const TestResultPage: React.FC = () => {
           onClose={() => setSelectedMistake(null)}
           questionId={selectedMistake.questionId}
           selectedOptionId={selectedMistake.selectedOptionId}
+          sessionId={session.id}
           questionText={selectedMistake.questionText}
         />
       )}

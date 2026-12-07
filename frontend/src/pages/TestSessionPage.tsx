@@ -17,6 +17,7 @@ import { Question } from '../types/question';
 import { QuestionView } from '../components/testing/QuestionView';
 import { QuestionNav } from '../components/testing/QuestionNav';
 import { LoadingSpinner } from '../components/common/LoadingSpinner';
+import { formatApiError } from '../utils/apiError';
 
 export const TestSessionPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
@@ -207,6 +208,9 @@ export const TestSessionPage: React.FC = () => {
         }
       } catch (err) {
         console.error('Failed to submit answer:', err);
+        setError(formatApiError(err, 'Не вдалося зберегти відповідь. Спробуйте ще раз.'));
+        setSubmitting(false);
+        return;
       } finally {
         setSubmitting(false);
       }
