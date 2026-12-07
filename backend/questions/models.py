@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 from .validators import validate_question_image
 
@@ -13,6 +14,11 @@ class Question(models.Model):
         PENDING = "pending", "Очікує перевірки"
         APPROVED = "approved", "Схвалено"
         REJECTED = "rejected", "Відхилено"
+
+    class LinkStatus(models.TextChoices):
+        VERIFIED = "verified", "Підтверджено"
+        NEEDS_REVIEW = "needs_review", "Потребує ручної перевірки"
+        UNLINKED = "unlinked", "Не прив'язано"
 
     text = models.TextField(
         verbose_name="Текст питання",
@@ -34,6 +40,30 @@ class Question(models.Model):
         blank=True,
         related_name="questions",
         verbose_name="Пов'язані пункти ПДР",
+    )
+    rule_references = models.JSONField(
+        default=dict,
+        blank=True,
+        verbose_name="Структуровані посилання на ПДР (пункти, знаки, розмітка)",
+    )
+    link_status = models.CharField(
+        max_length=20,
+        choices=LinkStatus.choices,
+        default=LinkStatus.UNLINKED,
+        db_index=True,
+        verbose_name="Статус прив'язки до ПДР",
+    )
+    link_note = models.TextField(
+        blank=True,
+        verbose_name="Примітка щодо прив'язки до ПДР",
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_questions",
+        verbose_name="Автор генерації",
     )
     question_type = models.CharField(
         max_length=20,

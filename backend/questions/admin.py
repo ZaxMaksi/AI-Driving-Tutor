@@ -22,6 +22,7 @@ class QuestionAdmin(admin.ModelAdmin):
         "section",
         "question_type",
         "ai_status",
+        "link_status",
         "difficulty",
         "is_active",
         "created_at",
@@ -29,13 +30,25 @@ class QuestionAdmin(admin.ModelAdmin):
     list_filter = (
         "question_type",
         "ai_status",
+        "link_status",
         "is_active",
         "difficulty",
         "section",
     )
-    search_fields = ("text", "explanation")
+    search_fields = ("text", "explanation", "link_note")
     filter_horizontal = ("rule_points",)
     inlines = [AnswerOptionInline, QuestionImageInline]
+    actions = ["approve_ai_questions", "reject_ai_questions"]
+
+    @admin.action(description="Схвалити вибрані питання для банку тестів")
+    def approve_ai_questions(self, request, queryset):
+        updated = queryset.update(ai_status=Question.AIStatus.APPROVED, is_active=True)
+        self.message_user(request, f"Схвалено {updated} питань.")
+
+    @admin.action(description="Відхилити вибрані питання")
+    def reject_ai_questions(self, request, queryset):
+        updated = queryset.update(ai_status=Question.AIStatus.REJECTED, is_active=False)
+        self.message_user(request, f"Відхилено {updated} питань.")
 
     def short_text(self, obj):
         return obj.text[:60] + "..." if len(obj.text) > 60 else obj.text

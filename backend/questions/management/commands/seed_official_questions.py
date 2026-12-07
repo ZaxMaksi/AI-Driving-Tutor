@@ -587,6 +587,20 @@ class Command(BaseCommand):
                     )
                     continue
 
+                rule_refs = item.get("rule_references") or {
+                    "points": item.get("points", []),
+                    "signs": [],
+                    "markings": [],
+                }
+                is_active_flag = item.get("is_active", True)
+                default_link_status = (
+                    Question.LinkStatus.VERIFIED
+                    if item.get("points")
+                    else Question.LinkStatus.UNLINKED
+                )
+                link_status = item.get("link_status", default_link_status)
+                link_note = item.get("link_note", "")
+
                 question, created = Question.objects.get_or_create(
                     text=item["text"],
                     defaults={
@@ -595,7 +609,10 @@ class Command(BaseCommand):
                         "difficulty": item["difficulty"],
                         "question_type": Question.QuestionType.OFFICIAL,
                         "ai_status": Question.AIStatus.APPROVED,
-                        "is_active": True,
+                        "is_active": is_active_flag,
+                        "rule_references": rule_refs,
+                        "link_status": link_status,
+                        "link_note": link_note,
                     },
                 )
 
@@ -606,15 +623,26 @@ class Command(BaseCommand):
                     question.section = section
                     question.explanation = item["explanation"]
                     question.difficulty = item["difficulty"]
-                    question.is_active = True
+                    question.is_active = is_active_flag
                     question.ai_status = Question.AIStatus.APPROVED
+                    question.rule_references = rule_refs
+                    question.link_status = link_status
+                    question.link_note = link_note
                     question.save()
 
-                # Link points
+                # Link verified RulePoints cleanly (replace stale/wrong M2M links)
+                linked_pts = []
                 for pt_num in item.get("points", []):
                     pt = RulePoint.objects.filter(number=pt_num).first()
                     if pt:
-                        question.rule_points.add(pt)
+                        linked_pts.append(pt)
+                    else:
+                        self.stdout.write(
+                            self.style.WARNING(
+                                f"Пункт ПДР '{pt_num}' не знайдено у БД для питання #{question.id}"
+                            )
+                        )
+                question.rule_points.set(linked_pts)
 
                 # Answers options
                 existing_options = {opt.text: opt for opt in question.answers.all()}

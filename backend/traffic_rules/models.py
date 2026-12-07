@@ -1,4 +1,5 @@
 from django.db import models
+from pgvector.django import HnswIndex, VectorField
 
 
 class RuleDocument(models.Model):
@@ -140,3 +141,122 @@ class RulePoint(models.Model):
 
     def __str__(self):
         return f"Пункт {self.number}"
+
+
+class RuleChunk(models.Model):
+    """Смисловий фрагмент (chunk) нормативного тексту ПДР із векторним embedding."""
+
+    class ProvisionType(models.TextChoices):
+        RULE_POINT = "rule_point", "Пункт ПДР"
+        ROAD_SIGN = "road_sign", "Дорожній знак"
+        ROAD_MARKING = "road_marking", "Дорожня розмітка"
+        SECTION_RULE = "section_rule", "Загальне правило розділу"
+
+    document = models.ForeignKey(
+        RuleDocument,
+        on_delete=models.CASCADE,
+        related_name="chunks",
+        verbose_name="Нормативний документ",
+    )
+    section = models.ForeignKey(
+        RuleSection,
+        on_delete=models.CASCADE,
+        related_name="chunks",
+        verbose_name="Розділ ПДР",
+    )
+    rule_point = models.ForeignKey(
+        RulePoint,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="chunks",
+        verbose_name="Пункт ПДР",
+    )
+    provision_type = models.CharField(
+        max_length=20,
+        choices=ProvisionType.choices,
+        default=ProvisionType.RULE_POINT,
+        db_index=True,
+        verbose_name="Тип норми",
+    )
+    provision_code = models.CharField(
+        max_length=40,
+        db_index=True,
+        verbose_name="Код пункту / знака / розмітки",
+    )
+    chunk_index = models.PositiveIntegerField(
+        default=0,
+        verbose_name="Порядковий номер фрагмента",
+    )
+    title = models.CharField(
+        max_length=255,
+        blank=True,
+        verbose_name="Заголовок фрагмента",
+    )
+    text = models.TextField(
+        verbose_name="Текст фрагмента",
+    )
+    char_count = models.PositiveIntegerField(
+        default=0,
+        verbose_name="Кількість символів",
+    )
+    token_estimate = models.PositiveIntegerField(
+        default=0,
+        verbose_name="Оцінка токенів",
+    )
+    source_hash = models.CharField(
+        max_length=64,
+        db_index=True,
+        verbose_name="SHA-256 тексту фрагмента",
+    )
+    document_version = models.CharField(
+        max_length=50,
+        default="1.0",
+        verbose_name="Версія документа",
+    )
+    embedding_model = models.CharField(
+        max_length=100,
+        blank=True,
+        db_index=True,
+        verbose_name="Модель embedding",
+    )
+    embedding_dim = models.PositiveSmallIntegerField(
+        default=768,
+        verbose_name="Розмірність embedding",
+    )
+    embedding = VectorField(
+        dimensions=768,
+        null=True,
+        blank=True,
+        verbose_name="Векторне представлення",
+    )
+    prev_chunk = models.ForeignKey(
+        "self",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="next_chunks",
+        verbose_name="Попередній фрагмент",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Фрагмент ПДР (RAG)"
+        verbose_name_plural = "Фрагменти ПДР (RAG)"
+        ordering = ["section__number", "chunk_index", "id"]
+        unique_together = [
+            ("document", "section", "provision_type", "provision_code", "chunk_index")
+        ]
+        indexes = [
+            HnswIndex(
+                fields=["embedding"],
+                name="rulechunk_emb_hnsw",
+                m=16,
+                ef_construction=64,
+                opclasses=["vector_cosine_ops"],
+            )
+        ]
+
+    def __str__(self):
+        return f"[{self.section.number}] {self.provision_code} #{self.chunk_index}"

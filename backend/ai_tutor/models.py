@@ -10,6 +10,16 @@ class AIGenerationLog(models.Model):
         EXPLANATION = "explanation", "Пояснення помилки користувача"
         CONSULTATION = "consultation", "Відповідь на запитання користувача"
 
+    class Status(models.TextChoices):
+        SUCCESS = "success", "Успішно"
+        EMPTY_RESPONSE = "empty_response", "Порожня відповідь моделі"
+        SAFETY_BLOCKED = "safety_blocked", "Заблоковано фільтром безпеки"
+        TIMEOUT = "timeout", "Таймаут провайдера"
+        RATE_LIMITED = "rate_limited", "Перевищено ліміт запитів"
+        VALIDATION_FAILED = "validation_failed", "Помилка валідації відповіді"
+        INSUFFICIENT_CONTEXT = "insufficient_context", "Недостатньо контексту ПДР"
+        PROVIDER_ERROR = "provider_error", "Помилка AI-провайдера"
+
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -48,6 +58,41 @@ class AIGenerationLog(models.Model):
     is_successful = models.BooleanField(
         default=True,
         verbose_name="Успішно виконано",
+    )
+    status = models.CharField(
+        max_length=30,
+        choices=Status.choices,
+        default=Status.SUCCESS,
+        db_index=True,
+        verbose_name="Статус виклику",
+    )
+    provider = models.CharField(
+        max_length=30,
+        default="gemini",
+        verbose_name="AI-провайдер",
+    )
+    is_mock = models.BooleanField(
+        default=False,
+        db_index=True,
+        verbose_name="Mock-режим",
+    )
+    error_type = models.CharField(
+        max_length=100,
+        blank=True,
+        verbose_name="Тип помилки",
+    )
+    duration_ms = models.PositiveIntegerField(
+        default=0,
+        verbose_name="Тривалість виклику (мс)",
+    )
+    user_query = models.TextField(
+        blank=True,
+        verbose_name="Запит користувача",
+    )
+    retrieved_points = models.JSONField(
+        default=list,
+        blank=True,
+        verbose_name="Знайдені фрагменти/пункти ПДР",
     )
     error_message = models.TextField(
         blank=True,
