@@ -1,5 +1,8 @@
+import sys
 from datetime import timedelta
 from pathlib import Path
+from django.core.exceptions import ImproperlyConfigured
+from django.core.management.utils import get_random_secret_key
 import environ
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -10,6 +13,7 @@ env = environ.Env(
     DJANGO_DEBUG=(bool, False),
     DJANGO_ALLOWED_HOSTS=(list, ["localhost", "127.0.0.1"]),
     CORS_ALLOWED_ORIGINS=(list, ["http://localhost:5173"]),
+    CSRF_TRUSTED_ORIGINS=(list, ["http://localhost:5173", "http://127.0.0.1:5173"]),
 )
 
 # Load .env file from project root or backend dir
@@ -20,14 +24,32 @@ if root_env.exists():
 elif backend_env.exists():
     environ.Env.read_env(backend_env)
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = env("DJANGO_SECRET_KEY", default="django-insecure-default-key-change-in-production")
+IS_TESTING = "test" in sys.argv
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = env.bool("DJANGO_DEBUG", default=True)
+# Safe production default: DEBUG is False unless explicitly enabled
+DEBUG = env.bool("DJANGO_DEBUG", default=False)
+
+# Secret key must come from environment in production; no insecure hardcoded fallback
+_INSECURE_PLACEHOLDERS = {
+    "",
+    "replace_with_your_secret_key",
+    "django-insecure-default-key-change-in-production",
+    "changeme",
+}
+_raw_secret = env("DJANGO_SECRET_KEY", default="").strip()
+if _raw_secret in _INSECURE_PLACEHOLDERS:
+    if DEBUG or IS_TESTING:
+        # Ephemeral per-process key only for local debug/testing when env key is absent
+        SECRET_KEY = get_random_secret_key()
+    else:
+        raise ImproperlyConfigured(
+            "DJANGO_SECRET_KEY must be set to a secure non-empty value when DJANGO_DEBUG=False."
+        )
+else:
+    SECRET_KEY = _raw_secret
 
 ALLOWED_HOSTS = env.list("DJANGO_ALLOWED_HOSTS", default=["localhost", "127.0.0.1"])
-if DEBUG and "testserver" not in ALLOWED_HOSTS:
+if (DEBUG or IS_TESTING) and "testserver" not in ALLOWED_HOSTS:
     ALLOWED_HOSTS.append("testserver")
 
 
@@ -164,6 +186,13 @@ REST_FRAMEWORK = {
     ),
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": env("DRF_THROTTLE_ANON", default="60/min"),
+        "user": env("DRF_THROTTLE_USER", default="120/min"),
+        "ai_consult": env("AI_RATE_LIMIT_CONSULT", default="15/min"),
+        "ai_explain": env("AI_RATE_LIMIT_EXPLAIN", default="20/min"),
+        "ai_generate": env("AI_RATE_LIMIT_GENERATE", default="5/min"),
+    },
 }
 
 # drf-spectacular (OpenAPI 3 / Swagger)
@@ -186,13 +215,45 @@ SIMPLE_JWT = {
     "AUTH_HEADER_TYPES": ("Bearer",),
 }
 
-# CORS settings
+# CORS & CSRF settings
 CORS_ALLOWED_ORIGINS = env.list(
     "CORS_ALLOWED_ORIGINS",
-    default=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000"],
+    default=["http://localhost:5173", "http://127.0.0.1:5173"],
+)
+CSRF_TRUSTED_ORIGINS = env.list(
+    "CSRF_TRUSTED_ORIGINS",
+    default=["http://localhost:5173", "http://127.0.0.1:5173"],
 )
 CORS_ALLOW_CREDENTIALS = True
 
-# Google Gemini API settings
+# Production HTTP security hardening
+if not DEBUG and not IS_TESTING:
+    SECURE_CONTENT_TYPE_NOSNIFF = True
+    X_FRAME_OPTIONS = "DENY"
+    SESSION_COOKIE_HTTPONLY = True
+    CSRF_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SECURE = env.bool("DJANGO_SESSION_COOKIE_SECURE", default=True)
+    CSRF_COOKIE_SECURE = env.bool("DJANGO_CSRF_COOKIE_SECURE", default=True)
+    SECURE_SSL_REDIRECT = env.bool("DJANGO_SECURE_SSL_REDIRECT", default=False)
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+# Google Gemini API & RAG settings
+AI_PROVIDER_MODE = env("AI_PROVIDER_MODE", default="auto")  # auto | gemini | mock
 GEMINI_API_KEY = env("GEMINI_API_KEY", default="")
 GEMINI_MODEL = env("GEMINI_MODEL", default="gemini-2.5-flash")
+GEMINI_EMBEDDING_MODEL = env("GEMINI_EMBEDDING_MODEL", default="gemini-embedding-001")
+GEMINI_EMBEDDING_DIM = env.int("GEMINI_EMBEDDING_DIM", default=768)
+
+# AI reliability, timeouts, retries & budget settings
+AI_TIMEOUT_SECONDS = env.float("AI_TIMEOUT_SECONDS", default=30.0)
+AI_EMBEDDING_TIMEOUT_SECONDS = env.float("AI_EMBEDDING_TIMEOUT_SECONDS", default=15.0)
+AI_MAX_RETRIES = env.int("AI_MAX_RETRIES", default=2)
+AI_DAILY_TOKEN_BUDGET = env.int("AI_DAILY_TOKEN_BUDGET", default=250000)
+AI_MAX_GENERATIONS_PER_DAY = env.int("AI_MAX_GENERATIONS_PER_DAY", default=20)
+AI_MAX_QUERY_LENGTH = env.int("AI_MAX_QUERY_LENGTH", default=1000)
+AI_DEDUP_WINDOW_SECONDS = env.int("AI_DEDUP_WINDOW_SECONDS", default=15)
+
+# RAG retrieval settings
+RAG_TOP_K = env.int("RAG_TOP_K", default=6)
+RAG_MIN_SIMILARITY = env.float("RAG_MIN_SIMILARITY", default=0.45)
+RAG_MAX_CONTEXT_CHARS = env.int("RAG_MAX_CONTEXT_CHARS", default=6000)
