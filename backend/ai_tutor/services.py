@@ -174,7 +174,7 @@ class GeminiTutorService:
             valid_points_list=valid_points_str,
         )
 
-        from ai_tutor.validators import GeneratedQuestionSchema
+        from ai_tutor.validators import GeminiQuestionWireSchema
 
         with AIBudgetGuard.guard_concurrency_and_dedup(
             user=user,
@@ -192,9 +192,9 @@ class GeminiTutorService:
                 call_fn=lambda: ai_provider.generate_structured(
                     system_instruction=SYSTEM_INSTRUCTION,
                     prompt=prompt,
-                    response_schema=GeneratedQuestionSchema,
+                    response_schema=GeminiQuestionWireSchema,
                     temperature=0.2,
-                    allow_retry=False,
+                    allow_retry=True,
                 ),
             )
 
@@ -277,11 +277,13 @@ class GeminiTutorService:
             rule_point_number=validated.normalized_point_number,
             explanation=validated.parsed.explanation,
         )
+        from ai_tutor.validators import GeminiVerificationWireSchema
+
         try:
             ver_res = ai_provider.generate_structured(
                 system_instruction=SYSTEM_INSTRUCTION,
                 prompt=verify_prompt,
-                response_schema=QuestionVerificationSchema,
+                response_schema=GeminiVerificationWireSchema,
                 temperature=0.0,
                 allow_retry=True,
             )

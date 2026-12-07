@@ -244,7 +244,7 @@ if not DEBUG and not IS_TESTING:
 # Google Gemini API & RAG settings
 AI_PROVIDER_MODE = env("AI_PROVIDER_MODE", default="auto")  # auto | gemini | mock
 GEMINI_API_KEY = env("GEMINI_API_KEY", default="")
-GEMINI_MODEL = env("GEMINI_MODEL", default="gemini-2.5-flash")
+GEMINI_MODEL = env("GEMINI_MODEL", default="gemini-3.5-flash-lite")
 GEMINI_EMBEDDING_MODEL = env("GEMINI_EMBEDDING_MODEL", default="gemini-embedding-001")
 GEMINI_EMBEDDING_DIM = env.int("GEMINI_EMBEDDING_DIM", default=768)
 

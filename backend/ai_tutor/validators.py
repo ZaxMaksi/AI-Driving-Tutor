@@ -10,6 +10,33 @@ from ai_tutor.exceptions import AIInvalidResponseError, AIQuestionValidationErro
 from traffic_rules.models import RulePoint
 
 
+class GeminiAnswerOptionWire(BaseModel):
+    text: str = Field(description="Текст варіанта відповіді")
+    is_correct: bool = Field(description="Чи є цей варіант відповіді правильним")
+
+
+class GeminiQuestionWireSchema(BaseModel):
+    """Схема для Gemini response_schema (без additionalProperties: false, яке не підтримується API)."""
+
+    text: str = Field(description="Текст навчального питання")
+    explanation: str = Field(
+        description="Вичерпне офіційне пояснення правильної відповіді з посиланням на ПДР"
+    )
+    rule_point_number: str = Field(
+        description="Номер пункту ПДР, на якому базується питання (наприклад, '1.10' або '12.4')"
+    )
+    answers: list[GeminiAnswerOptionWire] = Field(
+        description="Список від 3 до 4 унікальних варіантів відповідей, з яких РІВНО один правильний"
+    )
+
+
+class GeminiVerificationWireSchema(BaseModel):
+    """Схема верифікації для Gemini response_schema."""
+
+    is_supported: bool = Field(description="Чи повністю підтверджується правильна відповідь текстом ПДР")
+    reason: str = Field(description="Коротке обґрунтування результату перевірки")
+
+
 class GeneratedAnswerOption(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

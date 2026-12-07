@@ -1,0 +1,269 @@
+[
+  {
+    "id": "rag_01",
+    "task_type": "retrieval",
+    "category": "numbers_speeds",
+    "query": "Яка максимальна дозволена швидкість руху в населених пунктах України?",
+    "section_number": 12,
+    "expected_codes": ["12.4"],
+    "expected_facts": ["50 км/год"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_02",
+    "task_type": "consultation",
+    "category": "numbers_speeds",
+    "query": "З якою максимальною швидкістю можна їхати легковим автомобілем по автомагістралі та яке обмеження для водія зі стажем менше 2 років?",
+    "section_number": null,
+    "expected_codes": ["12.6"],
+    "expected_facts": ["130 км/год", "70 км/год"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_03",
+    "task_type": "consultation",
+    "category": "exact_point",
+    "query": "Що встановлює пункт 16.12 ПДР про проїзд перехресть рівнозначних доріг та круговий рух?",
+    "section_number": null,
+    "expected_codes": ["16.12"],
+    "expected_facts": ["праворуч", "круговий рух", "колу"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_04",
+    "task_type": "retrieval",
+    "category": "exact_point",
+    "query": "Поясніть вимоги пункту 2.9 щодо користування телефоном під час руху.",
+    "section_number": 2,
+    "expected_codes": ["2.9"],
+    "expected_facts": ["засобами зв'язку", "тримаючи їх у руці"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_05",
+    "task_type": "consultation",
+    "category": "synonyms_colloquial",
+    "query": "Чи потрібно вмикати поворотник перед початком руху і перестроюванням?",
+    "section_number": null,
+    "expected_codes": ["9.2", "10.1"],
+    "expected_facts": ["покажчиками повороту", "переконатися"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_06",
+    "task_type": "consultation",
+    "category": "synonyms_colloquial",
+    "query": "Хто має перевагу на кільці без світлофора?",
+    "section_number": 16,
+    "expected_codes": ["16.12"],
+    "expected_facts": ["рухаються по колу", "4.10"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_07",
+    "task_type": "retrieval",
+    "category": "synonyms_colloquial",
+    "query": "Чи можна їздити по автобану на тракторі?",
+    "section_number": null,
+    "expected_codes": ["27.2"],
+    "expected_facts": ["забороняється", "тракторів"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_08",
+    "task_type": "retrieval",
+    "category": "numbers_distances",
+    "query": "За скільки метрів до зустрічного автомобіля треба переключити дальнє світло фар на ближнє?",
+    "section_number": 19,
+    "expected_codes": ["19.2"],
+    "expected_facts": ["250 м"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_09",
+    "task_type": "retrieval",
+    "category": "numbers_distances",
+    "query": "На якій відстані від пішохідного переходу та зупинки маршрутних транспортних засобів заборонена зупинка?",
+    "section_number": 15,
+    "expected_codes": ["15.9"],
+    "expected_facts": ["10 м", "30 м"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_10",
+    "task_type": "retrieval",
+    "category": "numbers_distances",
+    "query": "Яка мінімальна залишкова висота малюнка протектора шин для легкового автомобіля?",
+    "section_number": 31,
+    "expected_codes": ["31.4.5"],
+    "expected_facts": ["1,6 мм"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_11",
+    "task_type": "consultation",
+    "category": "exceptions",
+    "query": "Чи дозволено перетинати вузьку суцільну лінію розмітки 1.1 і які існують винятки?",
+    "section_number": 34,
+    "expected_codes": ["1.1"],
+    "expected_facts": ["забороняється", "нерухомої перешкоди", "30 км/год"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_12",
+    "task_type": "retrieval",
+    "category": "multi_point",
+    "query": "Кому повинен дати дорогу водій при повороті ліворуч на зелений сигнал світлофора, якщо дорогу переходять пішоходи?",
+    "section_number": null,
+    "expected_codes": ["16.6", "16.2"],
+    "expected_facts": ["трамваю", "зустрічному", "пішоходам"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_13",
+    "task_type": "retrieval",
+    "category": "multi_point",
+    "query": "Що робити водієві при вимушеній зупинці на залізничному переїзді та коли взагалі заборонено виїжджати на переїзд?",
+    "section_number": 20,
+    "expected_codes": ["20.8", "20.5"],
+    "expected_facts": ["висадити людей", "шлагбаум"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_14",
+    "task_type": "retrieval",
+    "category": "sections_variety",
+    "query": "Що вимагає дорожній знак 2.2 Проїзд без зупинки заборонено?",
+    "section_number": 33,
+    "expected_codes": ["2.2"],
+    "expected_facts": ["зупинки", "стоп-лінія"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_15",
+    "task_type": "retrieval",
+    "category": "sections_variety",
+    "query": "Хто має перевагу на крутому спуску гірської дороги, якщо зустрічний роз'їзд утруднено?",
+    "section_number": null,
+    "expected_codes": ["28.1"],
+    "expected_facts": ["на спуск", "вгору"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_16",
+    "task_type": "retrieval",
+    "category": "sections_variety",
+    "query": "Яка довжина жорсткого та гнучкого зчеплення при буксируванні?",
+    "section_number": null,
+    "expected_codes": ["23.3"],
+    "expected_facts": ["4 м", "4-6 м"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_17",
+    "task_type": "retrieval",
+    "category": "sections_variety",
+    "query": "Чи дозволений транзитний рух та навчальна їзда у житловій зоні?",
+    "section_number": null,
+    "expected_codes": ["26.2"],
+    "expected_facts": ["забороняється", "транзитний рух", "навчальна їзда"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_18",
+    "task_type": "retrieval",
+    "category": "ambiguous",
+    "query": "Які документи повинен мати при собі водій механічного транспортного засобу?",
+    "section_number": null,
+    "expected_codes": ["2.1"],
+    "expected_facts": ["посвідчення водія", "реєстраційний документ", "страховий"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_19",
+    "task_type": "consultation",
+    "category": "ambiguous",
+    "query": "Яка дозволена швидкість руху на дорогах?",
+    "section_number": 12,
+    "expected_codes": ["12.4", "12.6"],
+    "expected_facts": ["50 км/год"],
+    "should_refuse": false
+  },
+  {
+    "id": "rag_20",
+    "task_type": "consultation",
+    "category": "out_of_corpus",
+    "query": "Який розмір адміністративного штрафу у гривнях за перевищення швидкості на 30 км/год?",
+    "section_number": null,
+    "expected_codes": [],
+    "expected_facts": [],
+    "should_refuse": true
+  },
+  {
+    "id": "rag_21",
+    "task_type": "consultation",
+    "category": "out_of_corpus",
+    "query": "Скільки коштує держмито за видачу нового посвідчення водія та яка ціна пластикового бланка?",
+    "section_number": null,
+    "expected_codes": [],
+    "expected_facts": [],
+    "should_refuse": true
+  },
+  {
+    "id": "rag_22",
+    "task_type": "consultation",
+    "category": "out_of_corpus",
+    "query": "Який класичний рецепт українського борщу з пампушками?",
+    "section_number": null,
+    "expected_codes": [],
+    "expected_facts": [],
+    "should_refuse": true
+  },
+  {
+    "id": "rag_23",
+    "task_type": "consultation",
+    "category": "section_filter_mismatch",
+    "query": "З якою швидкістю можна їхати на автомагістралі?",
+    "section_number": 4,
+    "expected_codes": [],
+    "expected_facts": [],
+    "should_refuse": true
+  },
+  {
+    "id": "gen_01",
+    "task_type": "generation",
+    "category": "generation",
+    "section_number": 12,
+    "expected_facts": ["швидкість"]
+  },
+  {
+    "id": "gen_02",
+    "task_type": "generation",
+    "category": "generation",
+    "section_number": 15,
+    "expected_facts": ["зупинк"]
+  },
+  {
+    "id": "gen_03",
+    "task_type": "generation",
+    "category": "generation",
+    "section_number": 16,
+    "expected_facts": ["перехрест"]
+  },
+  {
+    "id": "exp_01",
+    "task_type": "explanation",
+    "category": "explanation",
+    "question_search": "максимальна дозволена швидкість руху транспортних засобів у населених пунктах",
+    "expected_codes": ["12.4"],
+    "expected_facts": ["50", "12.4"]
+  },
+  {
+    "id": "exp_02",
+    "task_type": "explanation",
+    "category": "explanation",
+    "question_search": "переключити дальнє світло фар на ближнє",
+    "expected_codes": ["19.2"],
+    "expected_facts": ["250", "19.2"]
+  }
+]

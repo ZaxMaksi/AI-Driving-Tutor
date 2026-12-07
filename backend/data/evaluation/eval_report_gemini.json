@@ -1,0 +1,540 @@
+{
+  "metrics": {
+    "mode": "gemini",
+    "is_mock": false,
+    "timestamp": "2026-12-07T12:10:11.108610+00:00",
+    "embedding_model": "gemini-embedding-001",
+    "ai_model": "gemini-3.5-flash-lite",
+    "retrieval": {
+      "cases_count": 19,
+      "top_k": 6,
+      "recall_at_1": 0.9474,
+      "recall_at_3": 1.0,
+      "recall_at_6": 1.0,
+      "mrr": 0.9737,
+      "section_filter_accuracy": 1.0
+    },
+    "ai_quality": {
+      "consultation_citation_accuracy": 1.0,
+      "unconfirmed_citation_rate": 0.1,
+      "unanswerable_refusal_rate": 1.0,
+      "explanation_citation_accuracy": 1.0,
+      "valid_question_generation_rate": 1.0,
+      "provider_errors": 0,
+      "avg_latency_ms": 5641.3,
+      "max_latency_ms": 33625,
+      "total_prompt_tokens": 29329,
+      "total_completion_tokens": 6231
+    }
+  },
+  "retrieval_details": [
+    {
+      "id": "rag_01",
+      "expected": [
+        "12.4"
+      ],
+      "retrieved": [
+        "12.4",
+        "12.6",
+        "12.9",
+        "12.10",
+        "12.5",
+        "12.10"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.7675,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_02",
+      "expected": [
+        "12.6"
+      ],
+      "retrieved": [
+        "12.6",
+        "30.3",
+        "27.3",
+        "4.1..4.13",
+        "27.2",
+        "12.9"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.759,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_03",
+      "expected": [
+        "16.12"
+      ],
+      "retrieved": [
+        "16.12",
+        "16.14",
+        "16.11",
+        "16.13",
+        "16.3",
+        "16.2"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.8098,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_04",
+      "expected": [
+        "2.9"
+      ],
+      "retrieved": [
+        "2.9",
+        "2.9",
+        "2.7",
+        "2.3",
+        "2.3",
+        "2.5"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.7884,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_05",
+      "expected": [
+        "9.2",
+        "10.1"
+      ],
+      "retrieved": [
+        "9.2",
+        "9.3",
+        "9.4",
+        "10.4",
+        "11.12",
+        "10.1"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.7759,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_06",
+      "expected": [
+        "16.12"
+      ],
+      "retrieved": [
+        "16.12",
+        "16.7",
+        "16.3",
+        "16.5",
+        "16.10",
+        "16.9"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.7423,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_07",
+      "expected": [
+        "27.2"
+      ],
+      "retrieved": [
+        "27.2",
+        "2.13",
+        "1.10",
+        "11.6",
+        "3.1..3.8",
+        "23.11"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.7252,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_08",
+      "expected": [
+        "19.2"
+      ],
+      "retrieved": [
+        "19.2",
+        "19.3",
+        "19.1",
+        "19.5",
+        "19.4",
+        "19.6"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.8082,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_09",
+      "expected": [
+        "15.9"
+      ],
+      "retrieved": [
+        "15.9",
+        "15.10",
+        "15.15",
+        "15.13",
+        "15.3",
+        "15.5"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.7861,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_10",
+      "expected": [
+        "31.4.5"
+      ],
+      "retrieved": [
+        "31.4.5",
+        "31.4.5",
+        "31.4.1",
+        "31.4.3",
+        "31.4.7"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.77,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_11",
+      "expected": [
+        "1.1"
+      ],
+      "retrieved": [
+        "1.1",
+        "1.37..1.39.1,1.39.2",
+        "34.sec.10",
+        "1.11..1.14.1,1.14.2,1.14.3",
+        "1.6..1.8",
+        "1.2..1.5"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.7853,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_12",
+      "expected": [
+        "16.2",
+        "16.6"
+      ],
+      "retrieved": [
+        "16.9",
+        "16.6",
+        "16.5",
+        "8.7.3",
+        "18.2",
+        "16.2"
+      ],
+      "first_rank": 2,
+      "max_vector_score": 0.7482,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_13",
+      "expected": [
+        "20.8",
+        "20.5"
+      ],
+      "retrieved": [
+        "20.8",
+        "20.5",
+        "20.3",
+        "20.2",
+        "20.7",
+        "20.9"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.771,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_14",
+      "expected": [
+        "2.2"
+      ],
+      "retrieved": [
+        "2.1..2.5",
+        "2.6",
+        "7.2.2..7.2.4",
+        "3.40..3.43",
+        "3.33..3.39",
+        "33.sec.58"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.7061,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_15",
+      "expected": [
+        "28.1"
+      ],
+      "retrieved": [
+        "28.1",
+        "13.4",
+        "28.2",
+        "28.3",
+        "2.1..2.5",
+        "13.2"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.8138,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_16",
+      "expected": [
+        "23.3"
+      ],
+      "retrieved": [
+        "23.3",
+        "23.4",
+        "23.5",
+        "23.2",
+        "23.1",
+        "23.9"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.7913,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_17",
+      "expected": [
+        "26.2"
+      ],
+      "retrieved": [
+        "26.2",
+        "24.9",
+        "26.1",
+        "26.3",
+        "26.4",
+        "27.2"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.7882,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_18",
+      "expected": [
+        "2.1"
+      ],
+      "retrieved": [
+        "2.1",
+        "2.1",
+        "29.1",
+        "2.4",
+        "2.4"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.7856,
+      "retrieval_mode": "hybrid"
+    },
+    {
+      "id": "rag_19",
+      "expected": [
+        "12.6",
+        "12.4"
+      ],
+      "retrieved": [
+        "12.6",
+        "12.10",
+        "12.4",
+        "12.9",
+        "12.8",
+        "12.2"
+      ],
+      "first_rank": 1,
+      "max_vector_score": 0.7712,
+      "retrieval_mode": "hybrid"
+    }
+  ],
+  "llm_details": [
+    {
+      "id": "rag_02",
+      "task": "consultation",
+      "sufficient_context": true,
+      "citations": [
+        "12.6",
+        "30.3",
+        "27.3",
+        "4.1..4.13",
+        "27.2",
+        "12.9",
+        "12.4"
+      ],
+      "unverified_citations": [],
+      "duration_ms": 8938
+    },
+    {
+      "id": "rag_03",
+      "task": "consultation",
+      "sufficient_context": true,
+      "citations": [
+        "16.12",
+        "16.14",
+        "16.11",
+        "16.13",
+        "16.3",
+        "16.2"
+      ],
+      "unverified_citations": [],
+      "duration_ms": 3500
+    },
+    {
+      "id": "rag_05",
+      "task": "consultation",
+      "sufficient_context": true,
+      "citations": [
+        "9.2",
+        "9.3",
+        "9.4",
+        "10.4",
+        "11.12",
+        "10.1"
+      ],
+      "unverified_citations": [],
+      "duration_ms": 4094
+    },
+    {
+      "id": "rag_06",
+      "task": "consultation",
+      "sufficient_context": true,
+      "citations": [
+        "16.12",
+        "16.7",
+        "16.3",
+        "16.5",
+        "16.10",
+        "16.9"
+      ],
+      "unverified_citations": [],
+      "duration_ms": 2905
+    },
+    {
+      "id": "rag_11",
+      "task": "consultation",
+      "sufficient_context": true,
+      "citations": [
+        "1.1",
+        "1.37..1.39.1,1.39.2",
+        "34.sec.10",
+        "1.11..1.14.1,1.14.2,1.14.3",
+        "1.6..1.8",
+        "1.2..1.5"
+      ],
+      "unverified_citations": [],
+      "duration_ms": 3469
+    },
+    {
+      "id": "rag_19",
+      "task": "consultation",
+      "sufficient_context": true,
+      "citations": [
+        "12.6",
+        "12.10",
+        "12.4",
+        "12.9",
+        "12.8",
+        "12.2"
+      ],
+      "unverified_citations": [],
+      "duration_ms": 3545
+    },
+    {
+      "id": "rag_20",
+      "task": "consultation",
+      "sufficient_context": true,
+      "citations": [
+        "30.3",
+        "12.9",
+        "3.25..3.32",
+        "12.6",
+        "12.10",
+        "12.4"
+      ],
+      "unverified_citations": [
+        "33.1"
+      ],
+      "duration_ms": 7219
+    },
+    {
+      "id": "rag_21",
+      "task": "consultation",
+      "sufficient_context": false,
+      "citations": [],
+      "unverified_citations": [],
+      "duration_ms": 702
+    },
+    {
+      "id": "rag_22",
+      "task": "consultation",
+      "sufficient_context": false,
+      "citations": [],
+      "unverified_citations": [],
+      "duration_ms": 702
+    },
+    {
+      "id": "rag_23",
+      "task": "consultation",
+      "sufficient_context": false,
+      "citations": [],
+      "unverified_citations": [],
+      "duration_ms": 672
+    },
+    {
+      "id": "exp_01",
+      "task": "explanation",
+      "citations": [
+        "12.4",
+        "12.6",
+        "5.55..5.56",
+        "5.51..5.54"
+      ],
+      "duration_ms": 5282
+    },
+    {
+      "id": "exp_02",
+      "task": "explanation",
+      "citations": [
+        "19.2",
+        "9.8",
+        "19.3",
+        "19.1"
+      ],
+      "duration_ms": 3358
+    },
+    {
+      "id": "gen_01",
+      "task": "generation",
+      "valid": true,
+      "point": [
+        "12.7"
+      ],
+      "duration_ms": 3016
+    },
+    {
+      "id": "gen_02",
+      "task": "generation",
+      "valid": true,
+      "point": [
+        "15.10"
+      ],
+      "duration_ms": 3592
+    },
+    {
+      "id": "gen_03",
+      "task": "generation",
+      "valid": true,
+      "point": [
+        "16.12"
+      ],
+      "duration_ms": 33625
+    }
+  ]
+}

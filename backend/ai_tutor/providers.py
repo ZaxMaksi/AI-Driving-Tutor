@@ -110,10 +110,11 @@ def _classify_provider_error(exc: Exception) -> Exception:
     msg = str(exc).lower()
     if "429" in msg or "resource_exhausted" in msg or "quota" in msg or "rate" in msg:
         return AIRateLimitError("Перевищено квоту або частоту запитів до зовнішнього AI-провайдера.")
-    if "timeout" in msg or "timed out" in msg:
+    if "timeout" in msg or "timed out" in msg or "deadline" in msg:
         return AITimeoutError()
     if "safety" in msg or "blocked" in msg:
         return AISafetyBlockedError()
+    logger.warning("Unclassified provider exception (%s): %s", type(exc).__name__, str(exc)[:300])
     return AIProviderUnavailableError("Зовнішній сервіс ШІ тимчасово недоступний.")
 
 
