@@ -255,5 +255,5 @@ AI_DEDUP_WINDOW_SECONDS = env.int("AI_DEDUP_WINDOW_SECONDS", default=15)
 
 # RAG retrieval settings
 RAG_TOP_K = env.int("RAG_TOP_K", default=6)
-RAG_MIN_SIMILARITY = env.float("RAG_MIN_SIMILARITY", default=0.45)
+RAG_MIN_SIMILARITY = env.float("RAG_MIN_SIMILARITY", default=0.64)
 RAG_MAX_CONTEXT_CHARS = env.int("RAG_MAX_CONTEXT_CHARS", default=6000)

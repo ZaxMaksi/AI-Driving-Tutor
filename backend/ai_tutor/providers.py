@@ -1,0 +1,575 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import random
+import re
+import time
+from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from dataclasses import dataclass
+from typing import Any
+
+from django.conf import settings
+from google.genai import types
+
+from ai_tutor.client import get_gemini_client
+from ai_tutor.exceptions import (
+    AIInvalidResponseError,
+    AIProviderUnavailableError,
+    AIRateLimitError,
+    AISafetyBlockedError,
+    AITimeoutError,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class AIResult:
+    """Результат виклику текстової або структурованої AI-моделі."""
+
+    text: str
+    prompt_tokens: int
+    completion_tokens: int
+    model_name: str
+    provider: str
+    is_mock: bool
+    finish_reason: str = "STOP"
+
+
+@dataclass
+class EmbeddingResult:
+    """Результат генерації векторних представлень."""
+
+    vectors: list[list[float]]
+    model_name: str
+    provider: str
+    is_mock: bool
+    dim: int
+
+
+def _l2_normalize(vec: list[float]) -> list[float]:
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm <= 1e-12:
+        return vec
+    return [v / norm for v in vec]
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    """Визначає, чи є помилка тимчасовою (вартою обмеженого retry)."""
+    if isinstance(exc, (AITimeoutError, FuturesTimeoutError, TimeoutError, ConnectionError, OSError)):
+        return True
+    msg = str(exc).lower()
+    transient_markers = (
+        "timeout",
+        "timed out",
+        "temporarily unavailable",
+        "connection reset",
+        "connection aborted",
+        "503",
+        "502",
+        "504",
+        "429",
+        "resource_exhausted",
+        "rate limit",
+        "unavailable",
+    )
+    non_retryable_markers = (
+        "api_key_invalid",
+        "invalid api key",
+        "permission_denied",
+        "invalid_argument",
+        "400",
+        "401",
+        "403",
+        "404",
+    )
+    if any(m in msg for m in non_retryable_markers):
+        return False
+    return any(m in msg for m in transient_markers)
+
+
+def _classify_provider_error(exc: Exception) -> Exception:
+    """Мапить виняток SDK на типізовану помилку сервісного шару без витоку секретів."""
+    if isinstance(
+        exc,
+        (
+            AIProviderUnavailableError,
+            AITimeoutError,
+            AIRateLimitError,
+            AISafetyBlockedError,
+            AIInvalidResponseError,
+        ),
+    ):
+        return exc
+    if isinstance(exc, (FuturesTimeoutError, TimeoutError)):
+        return AITimeoutError()
+    msg = str(exc).lower()
+    if "429" in msg or "resource_exhausted" in msg or "quota" in msg or "rate" in msg:
+        return AIRateLimitError("Перевищено квоту або частоту запитів до зовнішнього AI-провайдера.")
+    if "timeout" in msg or "timed out" in msg:
+        return AITimeoutError()
+    if "safety" in msg or "blocked" in msg:
+        return AISafetyBlockedError()
+    return AIProviderUnavailableError("Зовнішній сервіс ШІ тимчасово недоступний.")
+
+
+def _execute_with_timeout_and_retries(
+    fn,
+    timeout_seconds: float,
+    max_retries: int,
+    allow_retry: bool = True,
+):
+    """Виконує зовнішній виклик з таймаутом та експоненційним backoff + jitter."""
+    attempts = (max_retries + 1) if allow_retry else 1
+    last_exc: Exception | None = None
+
+    for attempt in range(attempts):
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = executor.submit(fn)
+            result = future.result(timeout=timeout_seconds)
+            executor.shutdown(wait=False, cancel_futures=False)
+            return result
+        except FuturesTimeoutError as exc:
+            executor.shutdown(wait=False, cancel_futures=True)
+            last_exc = AITimeoutError()
+            is_retryable = allow_retry and attempt < attempts - 1
+            if not is_retryable:
+                raise last_exc from exc
+        except Exception as exc:
+            executor.shutdown(wait=False, cancel_futures=False)
+            last_exc = exc
+            if not allow_retry or attempt >= attempts - 1 or not _is_transient_error(exc):
+                raise _classify_provider_error(exc) from exc
+
+        delay = min(4.0, (0.5 * (2**attempt)) + random.uniform(0.05, 0.35))
+        time.sleep(delay)
+
+    assert last_exc is not None
+    raise _classify_provider_error(last_exc)
+
+
+class BaseAIProvider(ABC):
+    """Абстракція AI-провайдера для генерації відповідей та структурованих тестів."""
+
+    provider_name: str = "base"
+    is_mock: bool = False
+
+    @abstractmethod
+    def generate_text(
+        self,
+        *,
+        system_instruction: str,
+        prompt: str,
+        temperature: float = 0.3,
+        max_output_tokens: int = 1200,
+    ) -> AIResult:
+        pass
+
+    @abstractmethod
+    def generate_structured(
+        self,
+        *,
+        system_instruction: str,
+        prompt: str,
+        response_schema: Any,
+        temperature: float = 0.2,
+        allow_retry: bool = True,
+    ) -> AIResult:
+        pass
+
+
+class BaseEmbeddingProvider(ABC):
+    """Абстракція провайдера векторних представлень (embeddings)."""
+
+    provider_name: str = "base"
+    is_mock: bool = False
+    model_name: str = "base-embedding"
+    dim: int = 768
+
+    @abstractmethod
+    def embed_texts(self, texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> EmbeddingResult:
+        pass
+
+
+class GeminiAIProvider(BaseAIProvider):
+    """Реальний провайдер Google Gemini через google-genai SDK."""
+
+    provider_name = "gemini"
+    is_mock = False
+
+    def __init__(self, model_name: str | None = None):
+        self.model_name = model_name or getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
+        self.timeout_seconds = float(getattr(settings, "AI_TIMEOUT_SECONDS", 30.0))
+        self.max_retries = int(getattr(settings, "AI_MAX_RETRIES", 2))
+
+    def _extract_result(self, response: Any) -> AIResult:
+        if response is None:
+            raise AIInvalidResponseError("Модель повернула порожній об'єкт відповіді.", log_status="empty_response")
+
+        finish_reason = "STOP"
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            raw_reason = getattr(candidates[0], "finish_reason", None)
+            if raw_reason is not None:
+                finish_reason = str(raw_reason).split(".")[-1].upper()
+                if finish_reason in {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"}:
+                    raise AISafetyBlockedError(
+                        f"Відповідь моделі заблоковано фільтром безпеки ({finish_reason})."
+                    )
+
+        prompt_feedback = getattr(response, "prompt_feedback", None)
+        if prompt_feedback and getattr(prompt_feedback, "block_reason", None):
+            raise AISafetyBlockedError("Запит заблоковано фільтром безпеки моделі.")
+
+        usage = getattr(response, "usage_metadata", None)
+        prompt_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
+        completion_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+
+        text = getattr(response, "text", None)
+        if text is None or not str(text).strip():
+            log_stat = "empty_response"
+            raise AIInvalidResponseError(
+                "Модель повернула порожню текстову відповідь.",
+                log_status=log_stat,
+            )
+
+        return AIResult(
+            text=str(text).strip(),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            model_name=self.model_name,
+            provider=self.provider_name,
+            is_mock=False,
+            finish_reason=finish_reason,
+        )
+
+    def generate_text(
+        self,
+        *,
+        system_instruction: str,
+        prompt: str,
+        temperature: float = 0.3,
+        max_output_tokens: int = 1200,
+    ) -> AIResult:
+        def _call():
+            client = get_gemini_client()
+            return client.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config={
+                    "system_instruction": system_instruction,
+                    "temperature": temperature,
+                    "max_output_tokens": max_output_tokens,
+                    "http_options": types.HttpOptions(
+                        timeout=int(self.timeout_seconds * 1000),
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                    ),
+                },
+            )
+
+        response = _execute_with_timeout_and_retries(
+            _call,
+            timeout_seconds=self.timeout_seconds,
+            max_retries=self.max_retries,
+            allow_retry=True,
+        )
+        return self._extract_result(response)
+
+    def generate_structured(
+        self,
+        *,
+        system_instruction: str,
+        prompt: str,
+        response_schema: Any,
+        temperature: float = 0.2,
+        allow_retry: bool = False,
+    ) -> AIResult:
+        def _call():
+            client = get_gemini_client()
+            return client.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config={
+                    "system_instruction": system_instruction,
+                    "response_mime_type": "application/json",
+                    "response_schema": response_schema,
+                    "temperature": temperature,
+                    "http_options": types.HttpOptions(
+                        timeout=int(self.timeout_seconds * 1000),
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                    ),
+                },
+            )
+
+        response = _execute_with_timeout_and_retries(
+            _call,
+            timeout_seconds=self.timeout_seconds,
+            max_retries=self.max_retries,
+            allow_retry=allow_retry,
+        )
+        return self._extract_result(response)
+
+
+class GeminiEmbeddingProvider(BaseEmbeddingProvider):
+    """Провайдер embeddings через Google Gemini (`gemini-embedding-001`)."""
+
+    provider_name = "gemini"
+    is_mock = False
+
+    def __init__(self, model_name: str | None = None, dim: int | None = None):
+        self.model_name = model_name or getattr(settings, "GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+        self.dim = int(dim or getattr(settings, "GEMINI_EMBEDDING_DIM", 768))
+        self.timeout_seconds = float(getattr(settings, "AI_EMBEDDING_TIMEOUT_SECONDS", 15.0))
+        self.max_retries = int(getattr(settings, "AI_MAX_RETRIES", 2))
+
+    def embed_texts(self, texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> EmbeddingResult:
+        if not texts:
+            return EmbeddingResult([], self.model_name, self.provider_name, False, self.dim)
+
+        def _call():
+            client = get_gemini_client()
+            return client.models.embed_content(
+                model=self.model_name,
+                contents=texts,
+                config=types.EmbedContentConfig(
+                    task_type=task_type,
+                    output_dimensionality=self.dim,
+                    http_options=types.HttpOptions(
+                        timeout=int(self.timeout_seconds * 1000),
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                    ),
+                ),
+            )
+
+        response = _execute_with_timeout_and_retries(
+            _call,
+            timeout_seconds=self.timeout_seconds,
+            max_retries=self.max_retries,
+            allow_retry=True,
+        )
+        embeddings = getattr(response, "embeddings", None) or []
+        if len(embeddings) != len(texts):
+            raise AIInvalidResponseError("Кількість отриманих embeddings не відповідає запиту.")
+
+        vectors = [_l2_normalize(list(emb.values)) for emb in embeddings]
+        return EmbeddingResult(
+            vectors=vectors,
+            model_name=self.model_name,
+            provider=self.provider_name,
+            is_mock=False,
+            dim=self.dim,
+        )
+
+
+class MockEmbeddingProvider(BaseEmbeddingProvider):
+    """
+    Детермінований офлайн embedding-провайдер для тестів та локальної розробки без API-ключа.
+    Проєктує українські слова, основи та символьні n-грами у 768-вимірний нормалізований вектор.
+    """
+
+    provider_name = "mock"
+    is_mock = True
+
+    def __init__(self, dim: int | None = None):
+        self.dim = int(dim or getattr(settings, "GEMINI_EMBEDDING_DIM", 768))
+        self.model_name = "mock-hash-uk-v1"
+
+    @staticmethod
+    def _features(text: str) -> list[tuple[str, float]]:
+        norm = text.lower().replace("’", "'").replace("`", "'")
+        tokens = re.findall(r"[а-яіїєґa-z0-9]+(?:\.[0-9]+)*", norm)
+        feats: list[tuple[str, float]] = []
+        for tok in tokens:
+            if re.match(r"^\d+(?:\.\d+)+$", tok):
+                feats.append((f"code:{tok}", 4.0))
+            elif len(tok) >= 3:
+                feats.append((f"w:{tok}", 2.0))
+                if len(tok) >= 5:
+                    feats.append((f"stem:{tok[:5]}", 1.8))
+                for i in range(len(tok) - 2):
+                    feats.append((f"g3:{tok[i:i+3]}", 0.6))
+        return feats
+
+    def _embed_one(self, text: str) -> list[float]:
+        vec = [0.0] * self.dim
+        for feat, weight in self._features(text):
+            digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+            h = int.from_bytes(digest, "little")
+            idx = h % self.dim
+            sign = 1.0 if ((h >> 32) & 1) == 0 else -1.0
+            vec[idx] += sign * weight
+        return _l2_normalize(vec)
+
+    def embed_texts(self, texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> EmbeddingResult:
+        vectors = [self._embed_one(t) for t in texts]
+        return EmbeddingResult(
+            vectors=vectors,
+            model_name=self.model_name,
+            provider=self.provider_name,
+            is_mock=True,
+            dim=self.dim,
+        )
+
+
+class MockAIProvider(BaseAIProvider):
+    """
+    Детермінований офлайн AI-провайдер для локального запуску та тестів без GEMINI_API_KEY.
+    Явно позначає mock-режим та спирається виключно на передані фрагменти нормативного контексту.
+    """
+
+    provider_name = "mock"
+    is_mock = True
+    model_name = "mock-pdr-tutor-v1"
+
+    @staticmethod
+    def _extract_context_block(prompt: str) -> str:
+        m = re.search(
+            r"<NORMATIVE_CONTEXT_DATA>(.*?)</NORMATIVE_CONTEXT_DATA>",
+            prompt,
+            re.S,
+        )
+        return m.group(1).strip() if m else ""
+
+    @staticmethod
+    def _extract_codes(context: str) -> list[str]:
+        return list(dict.fromkeys(re.findall(r"Пункт\s+(\d+(?:\.\d+)*)", context)))
+
+    def generate_text(
+        self,
+        *,
+        system_instruction: str,
+        prompt: str,
+        temperature: float = 0.3,
+        max_output_tokens: int = 1200,
+    ) -> AIResult:
+        context = self._extract_context_block(prompt)
+        codes = self._extract_codes(context)
+        lines = [ln.strip() for ln in context.splitlines() if ln.strip() and not ln.startswith("[Розділ")]
+        snippet = " ".join(lines[:3])[:450]
+
+        if not context:
+            answer = (
+                "[Mock-режим] У доступному нормативному контексті ПДР не знайдено "
+                "достатніх підстав для відповіді."
+            )
+        elif "ПОМИЛК" in prompt.upper() or "<MISTAKE_ANALYSIS>" in prompt:
+            cite = f"пункту {codes[0]} ПДР" if codes else "наданих норм ПДР"
+            answer = (
+                f"[Mock-режим] Пояснення сформовано на основі {cite}.\n\n"
+                f"Нормативне обґрунтування: {snippet}\n\n"
+                "Зверніть увагу на точні вимоги зазначеного пункту Правил дорожнього руху України."
+            )
+        else:
+            cite_str = ", ".join(f"п. {c}" for c in codes[:3]) if codes else "наданих фрагментів ПДР"
+            answer = (
+                f"[Mock-режим] Згідно з {cite_str} ПДР України:\n\n"
+                f"{snippet}\n\n"
+                "Примітка: це детермінована демонстраційна відповідь локального mock-провайдера без виклику Gemini API."
+            )
+
+        return AIResult(
+            text=answer,
+            prompt_tokens=max(1, len(prompt) // 4),
+            completion_tokens=max(1, len(answer) // 4),
+            model_name=self.model_name,
+            provider=self.provider_name,
+            is_mock=True,
+        )
+
+    def generate_structured(
+        self,
+        *,
+        system_instruction: str,
+        prompt: str,
+        response_schema: Any,
+        temperature: float = 0.2,
+        allow_retry: bool = True,
+    ) -> AIResult:
+        context = self._extract_context_block(prompt)
+        codes = self._extract_codes(context)
+        # Якщо це запит семантичної верифікації
+        if "VERIFICATION_TASK" in prompt or "is_supported" in str(getattr(response_schema, "model_fields", {})):
+            payload = {
+                "is_supported": bool(codes or context),
+                "reason": "[Mock-режим] Підтверджено детермінованою перевіркою контексту.",
+            }
+            raw = json.dumps(payload, ensure_ascii=False)
+            return AIResult(
+                text=raw,
+                prompt_tokens=max(1, len(prompt) // 4),
+                completion_tokens=max(1, len(raw) // 4),
+                model_name=self.model_name,
+                provider=self.provider_name,
+                is_mock=True,
+            )
+
+        point_num = codes[0] if codes else ""
+        # Беремо перший змістовний рядок норми з контексту
+        rule_lines = [
+            ln.strip()
+            for ln in context.splitlines()
+            if ln.strip() and not ln.startswith("[Розділ") and not ln.startswith("{")
+        ]
+        fact = rule_lines[0][:220] if rule_lines else "Водій зобов'язаний дотримуватися вимог ПДР України."
+
+        payload = {
+            "text": f"[Mock-режим] Яке правило встановлює пункт {point_num} ПДР України щодо наведеної дорожньої норми?",
+            "explanation": f"[Mock-режим] Згідно з пунктом {point_num} ПДР України: {fact}",
+            "rule_point_number": point_num,
+            "answers": [
+                {"text": f"Діяти відповідно до вимоги ПДР: {fact}", "is_correct": True},
+                {"text": "Ігнорувати вимоги цього пункту за відсутності інших учасників руху.", "is_correct": False},
+                {"text": "Керуватися виключно власним розсудом незалежно від дорожньої обстановки.", "is_correct": False},
+                {"text": "Подавати безперервний звуковий сигнал замість дотримання правила.", "is_correct": False},
+            ],
+        }
+        raw = json.dumps(payload, ensure_ascii=False)
+        return AIResult(
+            text=raw,
+            prompt_tokens=max(1, len(prompt) // 4),
+            completion_tokens=max(1, len(raw) // 4),
+            model_name=self.model_name,
+            provider=self.provider_name,
+            is_mock=True,
+        )
+
+
+def resolve_provider_mode() -> str:
+    """Повертає фактичний режим AI-провайдера ('gemini' або 'mock')."""
+    configured = getattr(settings, "AI_PROVIDER_MODE", "auto").strip().lower()
+    has_key = bool(getattr(settings, "GEMINI_API_KEY", "").strip())
+
+    if configured == "mock":
+        return "mock"
+    if configured == "gemini":
+        if not has_key:
+            raise AIProviderUnavailableError(
+                "AI_PROVIDER_MODE=gemini вимагає налаштованого GEMINI_API_KEY."
+            )
+        return "gemini"
+    return "gemini" if has_key else "mock"
+
+
+def get_ai_provider() -> BaseAIProvider:
+    """Фабрика AI-провайдера відповідно до конфігурації середовища."""
+    if resolve_provider_mode() == "mock":
+        return MockAIProvider()
+    return GeminiAIProvider()
+
+
+def get_embedding_provider(force_mode: str | None = None) -> BaseEmbeddingProvider:
+    """Фабрика embedding-провайдера відповідно до конфігурації середовища."""
+    if force_mode == "mock":
+        return MockEmbeddingProvider()
+    if force_mode == "gemini":
+        if not getattr(settings, "GEMINI_API_KEY", "").strip():
+            raise AIProviderUnavailableError("GEMINI_API_KEY не налаштовано для gemini embedding.")
+        return GeminiEmbeddingProvider()
+    if resolve_provider_mode() == "mock":
+        return MockEmbeddingProvider()
+    return GeminiEmbeddingProvider()
