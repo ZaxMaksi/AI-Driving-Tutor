@@ -22,7 +22,7 @@ export const HomePage: React.FC = () => {
         <div className="relative z-10 max-w-3xl space-y-6">
           <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white/10 backdrop-blur-md border border-white/20 text-xs md:text-sm font-semibold text-blue-200">
             <Sparkles className="w-4 h-4 text-amber-300 animate-pulse" />
-            <span>Інтелектуальна підготовка з Google Gemini 2.5</span>
+            <span>Інтелектуальна підготовка з Google Gemini 3.5</span>
           </div>
 
           <h1 className="text-3xl md:text-5xl lg:text-6xl font-extrabold tracking-tight leading-tight">
