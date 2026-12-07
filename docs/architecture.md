@@ -2,13 +2,13 @@
 
 ## 1. Загальний огляд
 
-У додатку реалізовано модульну монолітну реляційну структуру на базі PostgreSQL 18. Система розділена на 6 незалежних бізнес-додатків Django:
-1. `users` — автентифікація, кастомна модель користувача (вхід за email замість username), JWT-сесії (SimpleJWT).
-2. `traffic_rules` — офіційна нормативна база ПДР України (Постанова КМУ № 1306, розділи 1–34, 297 пунктів).
-3. `questions` — банк офіційних та ШІ-згенерованих питань, варіанти відповідей, прикріплені зображення з валідацією через Pillow.
-4. `testing` — сесії тестування знань користувачів (за темами, змішані, офіційний іспит), фіксація відповідей та обліку часу.
-5. `progress` — статистика користувача та динамічне відстеження рівня засвоєння тем ПДР.
-6. `ai_tutor` — сервісний шар взаємодії з Google Gemini API, журнал аудиту запитів `AIGenerationLog`, захист від галюцинацій та моніторинг використання токенів.
+У додатку реалізовано модульну монолітну реляційну та векторну структуру на базі PostgreSQL 18 із розширенням `pgvector`. Система розділена на 6 бізнес-додатків Django:
+1. `users` — автентифікація, кастомна модель користувача (`email` замість `username`), JWT-сесії (SimpleJWT).
+2. `traffic_rules` — офіційна нормативна база ПДР України (Постанова КМУ № 1306, розділи 1–34, 297 нумерованих пунктів) та таблиця фрагментів `RuleChunk` із 768-вимірними векторними представленнями.
+3. `questions` — банк офіційних та ШІ-згенерованих питань, варіанти відповідей, прив'язка до пунктів (`rule_points`) і структурованих посилань (`rule_references`, `link_status`, `link_note`), зображення з валідацією через Pillow.
+4. `testing` — сесії тестування (`by_topic`, `mixed`, `exam`, `ai_training`), фіксація питань білета (`SessionQuestion`), облік часу, серверна перевірка відповідей та захист відповідей під час активного іспиту.
+5. `progress` — зведена статистика користувача та динамічне відстеження рівня засвоєння тем ПДР.
+6. `ai_tutor` — сервісний шар взаємодії з абстракцією провайдерів (`GeminiAIProvider` / `MockAIProvider`), RAG-побудова контексту, 4-рівнева валідація питань, rate limits і бюджет токенів, журнал аудиту `AIGenerationLog` із фактичним обліком токенів і затримок.
 
 ---
 
@@ -20,54 +20,40 @@ erDiagram
     User ||--o| UserStatistics : "має"
     User ||--o{ TopicProgress : "відстежує"
     User ||--o{ AIGenerationLog : "генерує запити"
+    User ||--o{ Question : "створює (AI)"
 
     RuleDocument ||--|{ RuleSection : "містить"
+    RuleDocument ||--|{ RuleChunk : "індексує"
     RuleSection ||--|{ RulePoint : "складається з"
+    RuleSection ||--|{ RuleChunk : "містить фрагменти"
     RuleSection ||--o{ Question : "групує"
     RuleSection ||--o{ TestSession : "фокусує"
     RuleSection ||--o{ TopicProgress : "прогрес розділу"
+    RulePoint ||--o{ RuleChunk : "розбивається на"
+    RuleChunk ||--o| RuleChunk : "prev_chunk"
 
     Question ||--o{ RulePoint : "посилається на норми"
     Question ||--|{ AnswerOption : "має варіанти"
     Question ||--o{ QuestionImage : "ілюструється"
     Question ||--o{ UserAnswer : "відповідається у тесті"
+    Question ||--o{ SessionQuestion : "входить у білет"
 
+    TestSession ||--|{ SessionQuestion : "фіксує порядок"
     TestSession ||--|{ UserAnswer : "складається з відповідей"
     AnswerOption ||--o{ UserAnswer : "обрано користувачем"
 
-    User {
-        bigint id PK
-        varchar email UK "USERNAME_FIELD"
-        varchar first_name
-        varchar last_name
-        boolean is_active
-        boolean is_staff
-        timestamp date_joined
-    }
-
-    RuleDocument {
-        bigint id PK
-        varchar document_number "1306"
-        varchar title
-        date edition_date
-        boolean is_active
-        varchar sha256
-    }
-
-    RuleSection {
+    RuleChunk {
         bigint id PK
         bigint document_id FK
-        smallint number "1..34"
-        varchar title
-        text description
-    }
-
-    RulePoint {
-        bigint id PK
         bigint section_id FK
-        varchar number "1.1, 1.10"
+        bigint rule_point_id FK
+        varchar provision_type "rule_point | road_sign | road_marking | section_rule"
+        varchar provision_code
+        int chunk_index
         text text
-        boolean is_active
+        varchar source_hash
+        varchar embedding_model
+        vector_768 embedding "HNSW vector_cosine_ops"
     }
 
     Question {
@@ -77,106 +63,51 @@ erDiagram
         bigint section_id FK
         varchar question_type "official | ai_generated"
         varchar ai_status "pending | approved | rejected"
-        smallint difficulty "1..3"
+        varchar link_status "verified | needs_review | unlinked"
+        jsonb rule_references
+        bigint created_by_id FK
         boolean is_active
-    }
-
-    AnswerOption {
-        bigint id PK
-        bigint question_id FK
-        text text
-        boolean is_correct "Перевіряється виключно бекендом"
-        smallint order
-    }
-
-    QuestionImage {
-        bigint id PK
-        bigint question_id FK
-        varchar image "media/questions/..."
-        varchar caption
-        boolean is_main
-        smallint order
-    }
-
-    TestSession {
-        bigint id PK
-        bigint user_id FK
-        varchar mode "by_topic | mixed | exam | ai_training"
-        bigint section_id FK
-        smallint total_questions
-        smallint correct_answers_count
-        smallint incorrect_answers_count
-        boolean is_passed
-        varchar status "in_progress | completed | abandoned"
-        timestamp started_at
-        timestamp completed_at
-    }
-
-    UserAnswer {
-        bigint id PK
-        bigint session_id FK
-        bigint question_id FK
-        bigint selected_option_id FK
-        boolean is_correct
-        smallint time_spent_seconds
-        timestamp answered_at
-    }
-
-    UserStatistics {
-        bigint id PK
-        bigint user_id FK "1:1"
-        int total_tests_passed
-        int total_exams_passed
-        int total_questions_answered
-        int total_correct_answers
-        float success_rate_percent
-    }
-
-    TopicProgress {
-        bigint id PK
-        bigint user_id FK
-        bigint section_id FK
-        int questions_attempted
-        int correct_answers
-        int incorrect_answers
-        boolean is_mastered
     }
 
     AIGenerationLog {
         bigint id PK
         bigint user_id FK
         varchar request_type "question_generation | explanation | consultation"
+        varchar status "success | empty_response | safety_blocked | timeout | rate_limited | validation_failed | insufficient_context | provider_error"
+        varchar provider "gemini | mock"
+        boolean is_mock
         varchar model_name
-        text input_context
-        text response_text
+        int prompt_tokens
+        int completion_tokens
+        int duration_ms
+        jsonb retrieved_points
         boolean is_successful
     }
 ```
 
 ---
 
-## 3. Критичні архітектурні принципи
+## 3. Архітектура RAG-пошуку
 
-1. **Ізоляція підрахунку балів від ШІ:** Правильність кожної відповіді (`AnswerOption.is_correct` та `UserAnswer.is_correct`) встановлюється виключно Django-сервером через транзакційні перевірки в PostgreSQL. Модель Gemini не має доступу до зміни балів і результатів сесій.
-2. **Захист від галюцинацій у ПДР:** Будь-яка генерація пояснень або адаптивних запитань отримує виключно верифікований контекст конкретних пунктів `RulePoint` із PostgreSQL.
-3. **Модерація згенерованих питань:** Питання, створені ШІ (`ai_generated`), отримують початковий статус `pending` і можуть використовуватись лише у режимі спеціального тренування або після перевірки та схвалення адміністратором (`approved`).
+```mermaid
+flowchart LR
+    Q["Запит учня"] --> N["Нормалізація + коди пунктів + синоніми"]
+    N --> E["Embedding запиту (gemini-embedding-001 / mock)"]
+    E --> V["pgvector CosineDistance + фільтр section_id"]
+    N --> L["Лексичний пошук + точний збіг коду"]
+    V --> H["Гібридне ранжування (0.82 vec + 0.18 lex + code_boost)"]
+    L --> H
+    H --> T{"Поріг RAG_MIN_SIMILARITY >= 0.64?"}
+    T -- Ні --> R["Відмова без виклику LLM (insufficient_context)"]
+    T -- Так --> C["ContextBuilder -> структуровані теги даних"]
+    C --> LLM["AIProvider (Gemini / Mock) + аудит токенів"]
+```
 
 ---
 
-## 4. Клієнтська архітектура (Frontend)
+## 4. Критичні архітектурні принципи
 
-Клієнтська частина побудована як сучасний Single Page Application (SPA) на базі React 19, TypeScript та Vite:
-
-1. **Шар доступу до даних (`src/api/`):**
-   - Централізований екземпляр Axios (`client.ts`) з перехоплювачами (interceptors):
-     - Автоматичне додавання заголовка `Authorization: Bearer <access_token>` для захищених маршрутів.
-     - Перехоплювач відповідей зі статусом `401`: прозора спроба оновити токен через `/api/v1/auth/token/refresh/` за допомогою збереженого `refresh_token`, повторення черги невдалих запитів та завершення сесії лише у випадку невалідності токена оновлення.
-2. **Керування станом користувача (`src/context/AuthContext.tsx`):**
-   - Збереження профілю користувача, стану завантаження та глобальних подій авторизації.
-   - Компонент `ProtectedRoute.tsx` для захисту особистого кабінету, історії, активних тестів та аналітики.
-3. **Модульна структура сторінок (`src/pages/`):**
-   - `HomePage` — головна сторінка та швидкий старт режимів навчання.
-   - `TrafficRulesPage` / `SectionDetailPage` — структурований каталог та повнотекстовий пошук за нормами ПДР України.
-   - `TestingModesPage` / `TestSessionPage` / `TestResultPage` — повний цикл тестування з таймером зворотного відліку, інтерактивним навігатором питань (зелений/червоний/сірий статус) та перевіркою відповідей.
-   - `StatisticsPage` / `HistoryPage` / `ProfilePage` — детальна персональна аналітика, слабкі теми та налаштування.
-   - `AITutorPage` / `ExplainModal` — інтерактивна взаємодія з віртуальним автоінструктором на базі Google Gemini API.
+1. **Ізоляція підрахунку балів та екзаменаційних відповідей від клієнта і ШІ:** Правильність кожної відповіді, дострокове завершення при 3-й помилці та підсумковий результат встановлюються виключно Django-сервером. Під час активного іспиту серіалізатори та API розбору (`QuestionResultView`, `ExplainMistakeAPIView`) приховують правильні відповіді та пояснення.
+2. **RAG як єдине джерело істини ПДР:** Консультація (у т.ч. в режимі «Усі розділи») та пояснення помилок отримують лише реально знайдені фрагменти з PostgreSQL (без фіксованого зрізу `[:15]` та без загальної заглушки).
+3. **Модерація та багаторівнева валідація AI-питань:** Згенеровані питання проходять структурну, БД-нормативну, числову та семантичну перевірку і зберігаються у статусі `pending` до схвалення адміністратором.
+4. **Прозорий аудит та захист від зловживань:** Кожен виклик (успішний чи помилковий, включно з порожніми відповідями і таймаутами) фіксується в `AIGenerationLog` із реальними лічильниками токенів (`prompt_tokens`, `completion_tokens`) та `duration_ms`; діють rate limits і добовий бюджет.

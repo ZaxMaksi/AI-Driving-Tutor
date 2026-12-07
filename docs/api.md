@@ -36,11 +36,13 @@
 
 ---
 
-## 4. Банк питань та зображень (`/api/v1/questions/`)
+## 4. Банк питань, зображення та модерація (`/api/v1/questions/`)
 
-- `GET /api/v1/questions/` — фільтрація та отримання списку питань (параметри: `section_number`, `difficulty`, `question_type`).
-- `GET /api/v1/questions/{id}/` — перегляд питання для проходження тестування (**приховує** ознаку правильності `is_correct` у варіантах відповідей для захисту від підглядання).
-- `GET /api/v1/questions/{id}/result/` — детальний розбір питання після завершення сесії (з розкриттям поля `is_correct` та нормативного обґрунтування).
+- `GET /api/v1/questions/` — фільтрація та отримання списку активних і схвалених питань (`section_number`, `difficulty`, `question_type`, `has_image`).
+- `GET /api/v1/questions/{id}/` — перегляд питання для проходження тестування (приховує `is_correct` та не видає немодеровані питання звичайним користувачам).
+- `GET /api/v1/questions/{id}/result/` — детальний розбір питання (`is_correct`, `explanation`, `rule_points_numbers`, `rule_references`, `link_status`). **Вимагає автентифікації**, доступний лише після відповіді користувача на питання і **блокується (`403 Forbidden`)** під час будь-якої активної екзаменаційної сесії (`mode=exam`, `status=in_progress`).
+- `GET /api/v1/questions/moderation/pending/` — черга AI-питань в очікуванні модерації та питань зі статусом `needs_review` (**лише адміністратори `IsAdminUser`**).
+- `POST /api/v1/questions/moderation/{id}/review/` — схвалення або відхилення питання адміністратором (`action`: `approve` | `reject`, `note`).
 
 ---
 
@@ -48,8 +50,8 @@
 
 - `POST /api/v1/testing/start/` — створення нової тестової сесії (підтримувані режими: `exam`, `by_topic`, `mixed`, `ai_training`).
 - `GET /api/v1/testing/sessions/` — історія проходження тестів авторизованого користувача.
-- `GET /api/v1/testing/sessions/{id}/` — детальний перегляд обраної сесії з усіма наданими відповідями та помилками.
-- `POST /api/v1/testing/sessions/{id}/answer/` — відправка відповіді на питання (`question_id`, `selected_option_id`, `time_spent_seconds`). Правильність відповіді перевіряється виключно сервером.
+- `GET /api/v1/testing/sessions/{id}/` — детальний перегляд обраної сесії. Під час активного іспиту приховує правильні варіанти, пояснення та підказки пунктів.
+- `POST /api/v1/testing/sessions/{id}/answer/` — відправка відповіді на питання з білета поточної сесії (`question_id`, `selected_option_id`, `time_spent_seconds`). Правильність відповіді перевіряється виключно сервером.
 - `POST /api/v1/testing/sessions/{id}/finish/` — завершення тестування, розрахунок результату здачі ($\le 2$ помилок для іспиту) та автоматичне оновлення персональної статистики.
 
 ---
@@ -62,9 +64,11 @@
 
 ---
 
-## 7. AI Tutor (Gemini API) (`/api/v1/ai-tutor/`)
+## 7. AI Tutor (RAG + Gemini / Mock) (`/api/v1/ai-tutor/`)
 
-- `POST /api/v1/ai-tutor/generate-question/` — генерація нового навчального питання через Gemini API зі структурованою валідацією та збереженням у статусі `pending`.
-- `POST /api/v1/ai-tutor/explain-mistake/` — формування розгорнутого педагогічного пояснення помилки студента з обов'язковою прив'язкою до норм ПДР із PostgreSQL.
-- `POST /api/v1/ai-tutor/consult/` — консультація студента з віртуальним автоінструктором природною українською мовою.
-- `GET /api/v1/ai-tutor/logs/` — журнал аудиту звернень до LLM поточного користувача.
+- `GET /api/v1/ai-tutor/status/` — поточний режим провайдера (`gemini` | `mock`), `is_mock`, назва моделі, embedding-модель, кількість проіндексованих RAG-фрагментів та використана добова квота генерацій.
+- `POST /api/v1/ai-tutor/generate-question/` — генерація навчального питання за розділом ПДР із 4-рівневою валідацією та збереженням у статусі `pending` (rate limit `5/min`, добовий ліміт).
+- `POST /api/v1/ai-tutor/generated-questions/{id}/answer/` — перевірка відповіді учня на згенероване питання у навчальному режимі генератора з поверненням `is_correct`, правильного варіанта, пояснення та номерів пунктів ПДР (питання залишається в `pending`).
+- `POST /api/v1/ai-tutor/explain-mistake/` — пояснення помилки на основі прив'язаних до питання пунктів ПДР та RAG-доповнення (`question_id`, `selected_option_id`, опціонально `session_id`; rate limit `20/min`). Блокується (`403`) під час активного іспиту або до надання відповіді.
+- `POST /api/v1/ai-tutor/consult/` — консультація через гібридний векторний RAG по ПДР (`query`, опціонально `section_id`; rate limit `15/min`). Повертає `answer`, `citations`, `sufficient_context`, `is_mock`.
+- `GET /api/v1/ai-tutor/logs/` — журнал аудиту звернень поточного користувача (статуси, токени, тривалість, модель).
