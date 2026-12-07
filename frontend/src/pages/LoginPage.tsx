@@ -31,12 +31,17 @@ export const LoginPage: React.FC = () => {
       navigate(from, { replace: true });
     } catch (err: unknown) {
       console.error('Login error:', err);
-      const axiosError = err as { response?: { data?: { detail?: string; error?: string } } };
-      setError(
-        axiosError.response?.data?.detail ||
-          axiosError.response?.data?.error ||
-          'Невірний email або пароль. Спробуйте ще раз.'
-      );
+      const axiosError = err as { response?: { status?: number; data?: { detail?: string; error?: string } } };
+      const status = axiosError.response?.status;
+      if (axiosError.response?.data?.detail || axiosError.response?.data?.error) {
+        setError(axiosError.response.data.detail || axiosError.response.data.error || null);
+      } else if (status === 400 || status === 401) {
+        setError('Невірний email або пароль. Спробуйте ще раз.');
+      } else if (err instanceof Error && !axiosError.response) {
+        setError(err.message || 'Не вдалося виконати вхід. Перевірте з’єднання з сервером.');
+      } else {
+        setError('Не вдалося виконати вхід. Спробуйте пізніше.');
+      }
     } finally {
       setLoading(false);
     }

@@ -18,6 +18,13 @@ export interface AuthResponse {
   user: User;
 }
 
+export interface RawAuthPayload {
+  tokens?: Partial<AuthTokens>;
+  access?: string;
+  refresh?: string;
+  user?: User;
+}
+
 export interface LoginPayload {
   email: string;
   password: string;

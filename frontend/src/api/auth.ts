@@ -4,19 +4,21 @@ import {
   ChangePasswordPayload,
   LoginPayload,
   ProfileUpdatePayload,
+  RawAuthPayload,
   RegisterPayload,
   User,
 } from '../types/user';
+import { normalizeAuthResponse } from '../utils/authResponse';
 
 export const authApi = {
   async register(data: RegisterPayload): Promise<AuthResponse> {
-    const response = await apiClient.post<AuthResponse>('/auth/register/', data);
-    return response.data;
+    const response = await apiClient.post<RawAuthPayload>('/auth/register/', data);
+    return normalizeAuthResponse(response.data);
   },
 
   async login(data: LoginPayload): Promise<AuthResponse> {
-    const response = await apiClient.post<AuthResponse>('/auth/login/', data);
-    return response.data;
+    const response = await apiClient.post<RawAuthPayload>('/auth/login/', data);
+    return normalizeAuthResponse(response.data);
   },
 
   async logout(refreshToken: string): Promise<void> {
