@@ -253,7 +253,11 @@ GEMINI_EMBEDDING_MODEL = env("GEMINI_EMBEDDING_MODEL", default="gemini-embedding
 GEMINI_EMBEDDING_DIM = env.int("GEMINI_EMBEDDING_DIM", default=768)
 
 # AI reliability, timeouts, retries & budget settings
+# AI_TIMEOUT_SECONDS задає загальний дедлайн (бюджет часу) на весь користувацький AI-запит
+# включно з retrieval/embeddings, основною моделлю, retry, fallback-моделями та додатковими перевірками.
 AI_TIMEOUT_SECONDS = env.float("AI_TIMEOUT_SECONDS", default=30.0)
+AI_PER_ATTEMPT_TIMEOUT_SECONDS = env.float("AI_PER_ATTEMPT_TIMEOUT_SECONDS", default=0.0) or None
+AI_MIN_ATTEMPT_BUDGET_SECONDS = env.float("AI_MIN_ATTEMPT_BUDGET_SECONDS", default=0.2)
 AI_EMBEDDING_TIMEOUT_SECONDS = env.float("AI_EMBEDDING_TIMEOUT_SECONDS", default=15.0)
 AI_MAX_RETRIES = env.int("AI_MAX_RETRIES", default=2)
 AI_EXECUTOR_MAX_WORKERS = env.int("AI_EXECUTOR_MAX_WORKERS", default=16)

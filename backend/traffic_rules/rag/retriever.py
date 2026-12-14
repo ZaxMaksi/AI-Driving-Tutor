@@ -8,7 +8,7 @@ from django.conf import settings
 from django.db.models import F, Q
 from pgvector.django import CosineDistance
 
-from ai_tutor.exceptions import AIError
+from ai_tutor.exceptions import AIError, AITimeoutError
 from ai_tutor.providers import get_embedding_provider
 from traffic_rules.models import RuleChunk, RuleDocument
 
@@ -251,6 +251,17 @@ class RuleRetriever:
                     dist = float(getattr(chunk, "distance", 1.0) or 1.0)
                     sim = max(0.0, min(1.0, 1.0 - dist))
                     vector_candidates[chunk.id] = (chunk, sim)
+            except AITimeoutError as exc:
+                logger.warning("Таймаут embedding-провайдера під час retrieval: %s", exc)
+                return RetrievalResult(
+                    normalized_query=normalized_query,
+                    sufficient=False,
+                    reason="embedding_timeout",
+                    retrieval_mode="error",
+                    embedding_model=emb_model,
+                    is_mock_embedding=is_mock,
+                    error_message=str(exc.detail),
+                )
             except AIError as exc:
                 logger.error("Помилка embedding-провайдера під час retrieval: %s", exc)
                 return RetrievalResult(

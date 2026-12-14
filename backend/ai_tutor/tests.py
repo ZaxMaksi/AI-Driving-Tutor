@@ -1140,3 +1140,204 @@ class ExecutorLifecycleTests(APITestCase):
         self.assertEqual(executor.active_workers, 0)
         # Після звільнення пул знову приймає нові запити без витоку слотів
         self.assertEqual(executor.run(lambda: 42, timeout_seconds=1.0), 42)
+
+
+class GlobalDeadlineTests(APITestCase):
+    """Тести єдиного загального дедлайну AI-запиту (Задача D)."""
+
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user(
+            email="deadline_tester@example.com",
+            password="StrongPassword123!",
+        )
+        self.doc = RuleDocument.objects.create(
+            title="ПДР", document_number="1306", is_active=True, sha256="deadline-sha"
+        )
+        self.sec12 = RuleSection.objects.create(
+            document=self.doc, number=12, title="Швидкість руху", order=12
+        )
+        self.pt_12_4 = RulePoint.objects.create(
+            section=self.sec12,
+            number="12.4",
+            text="У населених пунктах рух транспортних засобів дозволяється із швидкістю не більше 50 км/год.",
+            order=1,
+        )
+        call_command("index_traffic_rules", provider="mock", verbosity=0)
+
+    def tearDown(self):
+        from ai_tutor.providers import get_ai_executor
+
+        get_ai_executor().shutdown(wait=False)
+
+    @override_settings(
+        AI_PROVIDER_MODE="gemini",
+        GEMINI_API_KEY="fake-test-key",
+        GEMINI_MODEL="gemini-3.5-flash-lite",
+        GEMINI_FALLBACK_MODELS=["gemini-3.5-flash", "gemini-3.6-flash"],
+        AI_TIMEOUT_SECONDS=0.25,
+        AI_MAX_RETRIES=2,
+        AI_EXECUTOR_MAX_WORKERS=8,
+    )
+    @patch("ai_tutor.providers.get_gemini_client")
+    def test_slow_primary_model_capped_by_global_deadline_no_fallback_cascade(self, mock_client_func):
+        """Повільна основна модель не викликає 4x таймауту через retry+fallback: запит обмежується дедлайном ~0.25 с."""
+        import threading
+        import time as _time
+
+        self.client.force_authenticate(user=self.user)
+        stop_evt = threading.Event()
+        called_models: list[str] = []
+
+        def _slow_generate(*, model, **kwargs):
+            called_models.append(model)
+            stop_evt.wait(timeout=0.5)
+            return AITutorAndRAGTests._mock_gemini_response("Згідно з п. 12.4 — 50 км/год.")
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = _slow_generate
+        mock_client_func.return_value = mock_client
+
+        started = _time.monotonic()
+        try:
+            resp = self.client.post(
+                reverse("ai_tutor:consult"),
+                {"query": "Яка дозволена швидкість у населених пунктах?"},
+            )
+            elapsed = _time.monotonic() - started
+        finally:
+            stop_evt.set()
+
+        self.assertEqual(resp.status_code, status.HTTP_504_GATEWAY_TIMEOUT)
+        # При дедлайні 0.25 с загальний час не може розтягуватися до 0.25 * 4 = 1.0+ с
+        self.assertLess(elapsed, 0.55)
+        self.assertEqual(called_models, ["gemini-3.5-flash-lite"])
+
+        log = AIGenerationLog.objects.filter(
+            request_type=AIGenerationLog.RequestType.CONSULTATION,
+            user=self.user,
+        ).latest("id")
+        self.assertFalse(log.is_successful)
+        self.assertEqual(log.status, AIGenerationLog.Status.TIMEOUT)
+        self.assertEqual(log.error_type, "AITimeoutError")
+        self.assertGreaterEqual(log.duration_ms, 200)
+
+    @override_settings(
+        AI_PROVIDER_MODE="gemini",
+        GEMINI_API_KEY="fake-test-key",
+        GEMINI_MODEL="gemini-3.5-flash-lite",
+        GEMINI_FALLBACK_MODELS=["gemini-3.5-flash", "gemini-3.6-flash"],
+        AI_TIMEOUT_SECONDS=0.35,
+        AI_PER_ATTEMPT_TIMEOUT_SECONDS=0.18,
+        AI_MIN_ATTEMPT_BUDGET_SECONDS=0.06,
+        AI_MAX_RETRIES=1,
+        AI_EXECUTOR_MAX_WORKERS=8,
+    )
+    @patch("ai_tutor.providers.get_gemini_client")
+    def test_fallback_receives_only_remaining_budget_and_skips_third_model_when_exhausted(
+        self, mock_client_func
+    ):
+        """Кожна резервна модель отримує лише залишок бюджету часу; третя модель не стартує при вичерпанні часу."""
+        import threading
+        import time as _time
+
+        self.client.force_authenticate(user=self.user)
+        stop_evt = threading.Event()
+        observed_timeouts_ms: list[tuple[str, int]] = []
+
+        def _hanging_models(*, model, config, **kwargs):
+            http_opts = config.get("http_options")
+            observed_timeouts_ms.append((model, getattr(http_opts, "timeout", 0)))
+            stop_evt.wait(timeout=0.45)
+            return AITutorAndRAGTests._mock_gemini_response("Згідно з п. 12.4 — 50 км/год.")
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = _hanging_models
+        mock_client_func.return_value = mock_client
+
+        started = _time.monotonic()
+        try:
+            resp = self.client.post(
+                reverse("ai_tutor:consult"),
+                {"query": "Яка дозволена швидкість у населених пунктах?"},
+            )
+            elapsed = _time.monotonic() - started
+        finally:
+            stop_evt.set()
+
+        self.assertEqual(resp.status_code, status.HTTP_504_GATEWAY_TIMEOUT)
+        self.assertLess(elapsed, 0.60)
+        # Третя модель ('gemini-3.6-flash') навіть не запускається, бо після перших двох залишок < min_attempt
+        called_names = [m for m, _ in observed_timeouts_ms]
+        self.assertNotIn("gemini-3.6-flash", called_names)
+        if len(observed_timeouts_ms) == 2:
+            # Друга модель отримала менший залишковий HTTP-таймаут, а не повні 350 мс
+            self.assertLess(observed_timeouts_ms[1][1], 350)
+
+    @override_settings(
+        AI_PROVIDER_MODE="gemini",
+        GEMINI_API_KEY="fake-test-key",
+        GEMINI_MODEL="gemini-3.5-flash-lite",
+        GEMINI_FALLBACK_MODELS=["gemini-3.5-flash"],
+        AI_TIMEOUT_SECONDS=0.35,
+        AI_MAX_RETRIES=0,
+        AI_EXECUTOR_MAX_WORKERS=8,
+    )
+    @patch("ai_tutor.providers.get_gemini_client")
+    def test_second_verification_call_shares_same_global_deadline(self, mock_client_func):
+        """Додатковий виклик AI-верифікації в generate_question вкладається в той самий загальний дедлайн."""
+        import threading
+        import time as _time
+        from ai_tutor.exceptions import AITimeoutError
+
+        stop_evt = threading.Event()
+        gen_payload = json.dumps(
+            {
+                "text": "Яка максимальна швидкість руху дозволена у населених пунктах України?",
+                "explanation": "Згідно з п. 12.4 у населених пунктах дозволено не більше 50 км/год.",
+                "rule_point_number": "12.4",
+                "answers": [
+                    {"text": "Не більше 50 км/год", "is_correct": True},
+                    {"text": "Не більше 70 км/год", "is_correct": False},
+                    {"text": "Не більше 90 км/год", "is_correct": False},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        call_num = 0
+
+        def _gen_then_slow_verify(*, model, **kwargs):
+            nonlocal call_num
+            call_num += 1
+            if call_num == 1:
+                _time.sleep(0.18)
+                return AITutorAndRAGTests._mock_gemini_response(gen_payload, 150, 60)
+            # Другий виклик (верифікація) перевищує залишок дедлайну (~0.17 с)
+            stop_evt.wait(timeout=0.5)
+            return AITutorAndRAGTests._mock_gemini_response(
+                json.dumps({"is_supported": True, "reason": "OK"})
+            )
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = _gen_then_slow_verify
+        mock_client_func.return_value = mock_client
+
+        before_q = Question.objects.count()
+        started = _time.monotonic()
+        try:
+            with self.assertRaises(AITimeoutError):
+                GeminiTutorService.generate_question(section_id=self.sec12.id, user=self.user)
+            elapsed = _time.monotonic() - started
+        finally:
+            stop_evt.set()
+
+        self.assertLess(elapsed, 0.60)
+        self.assertEqual(Question.objects.count(), before_q)
+        timeout_log = AIGenerationLog.objects.filter(
+            request_type=AIGenerationLog.RequestType.QUESTION_GENERATION,
+            status=AIGenerationLog.Status.TIMEOUT,
+            is_successful=False,
+        ).first()
+        self.assertIsNotNone(timeout_log)
+        self.assertEqual(timeout_log.error_type, "AITimeoutError")
+        self.assertGreaterEqual(timeout_log.duration_ms, 300)

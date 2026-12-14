@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import atexit
+import contextvars
+from contextlib import contextmanager
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -11,7 +14,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from django.conf import settings
@@ -285,30 +288,176 @@ def get_ai_executor() -> BoundedAIExecutor:
     return _ai_executor
 
 
+@dataclass
+class RequestDeadline:
+    """
+    Єдиний бюджет часу на весь користувацький AI-запит (основна модель, retry,
+    резервні моделі, embeddings та додаткова верифікація).
+    """
+
+    total_budget_seconds: float
+    started_at: float = field(default_factory=time.monotonic)
+    min_attempt_seconds: float = 0.15
+    per_attempt_cap_seconds: float | None = None
+
+    @classmethod
+    def start(
+        cls,
+        timeout_seconds: float | None = None,
+        *,
+        min_attempt_seconds: float | None = None,
+        per_attempt_cap_seconds: float | None = None,
+    ) -> "RequestDeadline":
+        raw_budget = float(
+            timeout_seconds
+            if timeout_seconds is not None
+            else getattr(settings, "AI_TIMEOUT_SECONDS", 30.0)
+        )
+        budget = max(0.02, raw_budget)
+        configured_min = float(
+            min_attempt_seconds
+            if min_attempt_seconds is not None
+            else getattr(settings, "AI_MIN_ATTEMPT_BUDGET_SECONDS", 0.2)
+        )
+        effective_min = max(0.015, min(configured_min, budget * 0.25))
+        cap = (
+            per_attempt_cap_seconds
+            if per_attempt_cap_seconds is not None
+            else getattr(settings, "AI_PER_ATTEMPT_TIMEOUT_SECONDS", None)
+        )
+        effective_cap = float(cap) if cap and float(cap) > 0 else None
+        return cls(
+            total_budget_seconds=budget,
+            started_at=time.monotonic(),
+            min_attempt_seconds=effective_min,
+            per_attempt_cap_seconds=effective_cap,
+        )
+
+    @property
+    def deadline_at(self) -> float:
+        return self.started_at + self.total_budget_seconds
+
+    def elapsed_seconds(self) -> float:
+        return max(0.0, time.monotonic() - self.started_at)
+
+    def elapsed_ms(self) -> int:
+        return int(self.elapsed_seconds() * 1000)
+
+    def remaining_seconds(self) -> float:
+        return max(0.0, self.deadline_at - time.monotonic())
+
+    def has_time_for_attempt(self) -> bool:
+        return self.remaining_seconds() >= self.min_attempt_seconds
+
+    def allocate_attempt_timeout(self, upper_bound: float | None = None) -> float:
+        rem = self.remaining_seconds()
+        if rem < self.min_attempt_seconds:
+            raise AITimeoutError(
+                f"Перевищено загальний час очікування відповіді ШІ ({self.total_budget_seconds:.1f} с)."
+            )
+        allocated = rem
+        if self.per_attempt_cap_seconds is not None:
+            allocated = min(allocated, self.per_attempt_cap_seconds)
+        if upper_bound is not None and upper_bound > 0:
+            allocated = min(allocated, float(upper_bound))
+        return max(0.005, allocated)
+
+
+_current_deadline_var: contextvars.ContextVar[RequestDeadline | None] = contextvars.ContextVar(
+    "ai_request_deadline", default=None
+)
+
+
+def get_current_deadline() -> RequestDeadline | None:
+    return _current_deadline_var.get()
+
+
+@contextmanager
+def bind_request_deadline(timeout_seconds: float | None = None):
+    """
+    Прив'язує спільний RequestDeadline до поточного користувацького AI-запиту.
+    Вкладені виклики (embeddings, генерація, додаткова AI-верифікація, fallback)
+    автоматично розділяють один і той самий залишок бюджету часу.
+    """
+    existing = _current_deadline_var.get()
+    if existing is not None:
+        yield existing
+        return
+
+    deadline = RequestDeadline.start(timeout_seconds=timeout_seconds)
+    token = _current_deadline_var.set(deadline)
+    try:
+        yield deadline
+    finally:
+        _current_deadline_var.reset(token)
+
+
+def _invoke_attempt_callable(fn, attempt_timeout: float):
+    try:
+        sig = inspect.signature(fn)
+        accepts_arg = any(
+            p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_arg = False
+    if accepts_arg:
+        return fn(attempt_timeout)
+    return fn()
+
+
 def _execute_with_timeout_and_retries(
     fn,
     timeout_seconds: float,
     max_retries: int,
     allow_retry: bool = True,
+    deadline: RequestDeadline | None = None,
 ):
-    """Виконує зовнішній виклик через керований пул із таймаутом та експоненційним backoff + jitter."""
+    """
+    Виконує зовнішній виклик через керований пул у межах спільного RequestDeadline.
+    Перед кожною спробою та перед backoff-паузою перевіряє залишок часу.
+    """
+    active_deadline = deadline or get_current_deadline() or RequestDeadline.start(timeout_seconds)
     attempts = (max_retries + 1) if allow_retry else 1
     last_exc: Exception | None = None
 
     for attempt in range(attempts):
+        attempt_timeout = active_deadline.allocate_attempt_timeout(upper_bound=timeout_seconds)
         try:
-            return _ai_executor.run(fn, timeout_seconds=timeout_seconds)
+            return _ai_executor.run(
+                lambda t=attempt_timeout: _invoke_attempt_callable(fn, t),
+                timeout_seconds=attempt_timeout,
+            )
         except AITimeoutError as exc:
             last_exc = exc
+            if not active_deadline.has_time_for_attempt():
+                raise AITimeoutError(
+                    f"Перевищено загальний час очікування відповіді ШІ ({active_deadline.total_budget_seconds:.1f} с)."
+                ) from exc
             is_retryable = allow_retry and attempt < attempts - 1
             if not is_retryable:
                 raise
         except Exception as exc:
             last_exc = exc
             if not allow_retry or attempt >= attempts - 1 or not _is_transient_error(exc):
+                if not active_deadline.has_time_for_attempt() and _is_sdk_timeout_exception(exc):
+                    raise AITimeoutError(
+                        f"Перевищено загальний час очікування відповіді ШІ ({active_deadline.total_budget_seconds:.1f} с)."
+                    ) from exc
                 raise _classify_provider_error(exc) from exc
 
         delay = min(4.0, (0.5 * (2**attempt)) + random.uniform(0.05, 0.35))
+        if active_deadline.remaining_seconds() - delay < active_deadline.min_attempt_seconds:
+            if isinstance(last_exc, AITimeoutError) or not active_deadline.has_time_for_attempt():
+                raise AITimeoutError(
+                    f"Перевищено загальний час очікування відповіді ШІ ({active_deadline.total_budget_seconds:.1f} с)."
+                )
+            raise _classify_provider_error(last_exc)
         time.sleep(delay)
 
     assert last_exc is not None
@@ -421,33 +570,48 @@ class GeminiAIProvider(BaseAIProvider):
     def _call_with_fallback(self, build_call_fn, *, allow_retry: bool) -> AIResult:
         """
         Виконує виклик основної моделі, а при її перевантаженні (503/429/timeout)
-        автоматично перемикається на резервні моделі зі списку GEMINI_FALLBACK_MODELS.
+        перемикається на резервні моделі СТРОГО в межах єдиного загального дедлайну запиту.
         """
         candidate_models = [self.model_name, *self.fallback_models]
         last_exc: Exception | None = None
 
-        for idx, candidate in enumerate(candidate_models):
-            is_primary = idx == 0
-            retries = (min(self.max_retries, 1) if self.fallback_models else self.max_retries) if is_primary else 0
-            try:
-                response = _execute_with_timeout_and_retries(
-                    lambda m=candidate: build_call_fn(m),
-                    timeout_seconds=self.timeout_seconds,
-                    max_retries=retries,
-                    allow_retry=allow_retry and is_primary,
-                )
-                return self._extract_result(response, model_name=candidate)
-            except (AIProviderUnavailableError, AITimeoutError, AIRateLimitError) as exc:
-                last_exc = exc
-                if idx < len(candidate_models) - 1:
-                    logger.warning(
-                        "Gemini model '%s' failed (%s); falling back to '%s'.",
-                        candidate,
-                        type(exc).__name__,
-                        candidate_models[idx + 1],
+        with bind_request_deadline(self.timeout_seconds) as deadline:
+            for idx, candidate in enumerate(candidate_models):
+                if not deadline.has_time_for_attempt():
+                    raise AITimeoutError(
+                        f"Перевищено загальний час очікування відповіді ШІ ({deadline.total_budget_seconds:.1f} с)."
                     )
-                    continue
-                raise
+                is_primary = idx == 0
+                retries = (
+                    (min(self.max_retries, 1) if self.fallback_models else self.max_retries)
+                    if is_primary
+                    else 0
+                )
+                try:
+                    response = _execute_with_timeout_and_retries(
+                        lambda attempt_timeout, m=candidate: build_call_fn(m, attempt_timeout),
+                        timeout_seconds=self.timeout_seconds,
+                        max_retries=retries,
+                        allow_retry=allow_retry and is_primary,
+                        deadline=deadline,
+                    )
+                    return self._extract_result(response, model_name=candidate)
+                except (AIProviderUnavailableError, AITimeoutError, AIRateLimitError) as exc:
+                    last_exc = exc
+                    if idx < len(candidate_models) - 1:
+                        if not deadline.has_time_for_attempt():
+                            raise AITimeoutError(
+                                f"Перевищено загальний час очікування відповіді ШІ ({deadline.total_budget_seconds:.1f} с)."
+                            ) from exc
+                        logger.warning(
+                            "Gemini model '%s' failed (%s); falling back to '%s' (remaining=%.2fs).",
+                            candidate,
+                            type(exc).__name__,
+                            candidate_models[idx + 1],
+                            deadline.remaining_seconds(),
+                        )
+                        continue
+                    raise
 
         assert last_exc is not None
         raise last_exc
@@ -474,8 +638,9 @@ class GeminiAIProvider(BaseAIProvider):
     ) -> AIResult:
         sdk_contents = self._build_sdk_contents(prompt, contents_parts)
 
-        def _build_call(model_name: str):
+        def _build_call(model_name: str, attempt_timeout: float):
             client = get_gemini_client()
+            timeout_ms = max(1, int(math.ceil(attempt_timeout * 1000)))
             return client.models.generate_content(
                 model=model_name,
                 contents=sdk_contents,
@@ -484,7 +649,7 @@ class GeminiAIProvider(BaseAIProvider):
                     "temperature": temperature,
                     "max_output_tokens": max_output_tokens,
                     "http_options": types.HttpOptions(
-                        timeout=int(self.timeout_seconds * 1000),
+                        timeout=timeout_ms,
                         retry_options=types.HttpRetryOptions(attempts=1),
                     ),
                 },
@@ -504,8 +669,9 @@ class GeminiAIProvider(BaseAIProvider):
     ) -> AIResult:
         sdk_contents = self._build_sdk_contents(prompt, contents_parts)
 
-        def _build_call(model_name: str):
+        def _build_call(model_name: str, attempt_timeout: float):
             client = get_gemini_client()
+            timeout_ms = max(1, int(math.ceil(attempt_timeout * 1000)))
             return client.models.generate_content(
                 model=model_name,
                 contents=sdk_contents,
@@ -515,7 +681,7 @@ class GeminiAIProvider(BaseAIProvider):
                     "response_schema": response_schema,
                     "temperature": temperature,
                     "http_options": types.HttpOptions(
-                        timeout=int(self.timeout_seconds * 1000),
+                        timeout=timeout_ms,
                         retry_options=types.HttpRetryOptions(attempts=1),
                     ),
                 },
@@ -540,8 +706,9 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
         if not texts:
             return EmbeddingResult([], self.model_name, self.provider_name, False, self.dim)
 
-        def _call():
+        def _call(attempt_timeout: float):
             client = get_gemini_client()
+            timeout_ms = max(1, int(math.ceil(attempt_timeout * 1000)))
             return client.models.embed_content(
                 model=self.model_name,
                 contents=texts,
@@ -549,18 +716,20 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
                     task_type=task_type,
                     output_dimensionality=self.dim,
                     http_options=types.HttpOptions(
-                        timeout=int(self.timeout_seconds * 1000),
+                        timeout=timeout_ms,
                         retry_options=types.HttpRetryOptions(attempts=1),
                     ),
                 ),
             )
 
-        response = _execute_with_timeout_and_retries(
-            _call,
-            timeout_seconds=self.timeout_seconds,
-            max_retries=self.max_retries,
-            allow_retry=True,
-        )
+        with bind_request_deadline(self.timeout_seconds) as deadline:
+            response = _execute_with_timeout_and_retries(
+                _call,
+                timeout_seconds=self.timeout_seconds,
+                max_retries=self.max_retries,
+                allow_retry=True,
+                deadline=deadline,
+            )
         embeddings = getattr(response, "embeddings", None) or []
         if len(embeddings) != len(texts):
             raise AIInvalidResponseError("Кількість отриманих embeddings не відповідає запиту.")

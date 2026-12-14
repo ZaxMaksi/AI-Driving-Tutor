@@ -12,6 +12,7 @@ from ai_tutor.exceptions import (
     AIError,
     AIProviderUnavailableError,
     AIQuestionValidationError,
+    AITimeoutError,
     AIValidationError,
 )
 from ai_tutor.models import AIGenerationLog
@@ -22,7 +23,9 @@ from ai_tutor.prompts import (
 from ai_tutor.providers import (
     AIResult,
     BaseAIProvider,
+    bind_request_deadline,
     get_ai_provider,
+    get_current_deadline,
 )
 from ai_tutor.throttles import AIBudgetGuard
 from ai_tutor.validators import (
@@ -71,9 +74,15 @@ class GeminiTutorService:
         )
 
         started = time.monotonic()
+        active_deadline = get_current_deadline()
         try:
             result: AIResult = call_fn()
-            log.duration_ms = int((time.monotonic() - started) * 1000)
+            elapsed_ms = (
+                active_deadline.elapsed_ms()
+                if active_deadline is not None
+                else int((time.monotonic() - started) * 1000)
+            )
+            log.duration_ms = elapsed_ms
             log.prompt_tokens = result.prompt_tokens
             log.completion_tokens = result.completion_tokens
             log.model_name = str(result.model_name)[:50]
@@ -86,23 +95,39 @@ class GeminiTutorService:
             return result
 
         except AIError as exc:
-            log.duration_ms = int((time.monotonic() - started) * 1000)
+            elapsed_ms = (
+                active_deadline.elapsed_ms()
+                if active_deadline is not None
+                else int((time.monotonic() - started) * 1000)
+            )
+            log.duration_ms = elapsed_ms
             log.is_successful = False
             log.status = getattr(exc, "log_status", AIGenerationLog.Status.PROVIDER_ERROR)
             log.error_type = type(exc).__name__
             log.error_message = str(exc.detail)[:1000]
             log.save()
-            logger.warning("AI call %s failed (%s): %s", request_type, log.error_type, log.error_message)
+            logger.warning(
+                "AI call %s failed after %dms (%s): %s",
+                request_type,
+                elapsed_ms,
+                log.error_type,
+                log.error_message,
+            )
             raise
 
         except Exception as exc:
-            log.duration_ms = int((time.monotonic() - started) * 1000)
+            elapsed_ms = (
+                active_deadline.elapsed_ms()
+                if active_deadline is not None
+                else int((time.monotonic() - started) * 1000)
+            )
+            log.duration_ms = elapsed_ms
             log.is_successful = False
             log.status = AIGenerationLog.Status.PROVIDER_ERROR
             log.error_type = type(exc).__name__
             log.error_message = str(exc)[:1000]
             log.save()
-            logger.error("Unexpected AI call error in %s (%s)", request_type, log.error_type)
+            logger.error("Unexpected AI call error in %s after %dms (%s)", request_type, elapsed_ms, log.error_type)
             raise AIProviderUnavailableError("Не вдалося виконати AI-запит через помилку провайдера.") from exc
 
     @staticmethod
@@ -119,6 +144,7 @@ class GeminiTutorService:
         response_text: str = "",
         error_type: str = "",
         error_message: str = "",
+        duration_ms: int = 0,
     ) -> None:
         AIGenerationLog.objects.create(
             user=user if getattr(user, "is_authenticated", False) else None,
@@ -134,6 +160,7 @@ class GeminiTutorService:
             status=status_code,
             error_type=error_type,
             error_message=error_message[:1000],
+            duration_ms=max(0, int(duration_ms)),
         )
 
     UNGROUNDED_ANSWER_REFUSAL = (
@@ -185,60 +212,74 @@ class GeminiTutorService:
 
         from ai_tutor.validators import GeminiQuestionWireSchema
 
-        with AIBudgetGuard.guard_concurrency_and_dedup(
-            user=user,
-            action="generate_question",
-            payload_key=str(section_id),
-            dedup_repeat=False,
-        ):
-            ai_result = cls._execute_ai_call(
-                request_type=AIGenerationLog.RequestType.QUESTION_GENERATION,
+        with bind_request_deadline() as deadline:
+            with AIBudgetGuard.guard_concurrency_and_dedup(
                 user=user,
-                provider=ai_provider,
-                input_context=built_ctx.context_text,
-                user_query=f"section_id={section_id}",
-                retrieved_points=built_ctx.retrieved_metadata,
-                call_fn=lambda: ai_provider.generate_structured(
-                    system_instruction=SYSTEM_INSTRUCTION,
-                    prompt=structured_prompt.rendered_prompt,
-                    contents_parts=structured_prompt.parts,
-                    response_schema=GeminiQuestionWireSchema,
-                    temperature=0.2,
-                    allow_retry=True,
-                ),
-            )
-
-        try:
-            validated = QuestionGenerationValidator.parse_and_validate(
-                raw_json_text=ai_result.text,
-                section_id=section.id,
-                allowed_point_numbers=built_ctx.valid_point_numbers,
-                context_text=built_ctx.context_text,
-            )
-
-            # Додаткова AI-верифікація відповідності для реального Gemini-провайдера
-            if not ai_result.is_mock:
-                cls._verify_generated_question_with_ai(
-                    ai_provider=ai_provider,
-                    validated=validated,
+                action="generate_question",
+                payload_key=str(section_id),
+                dedup_repeat=False,
+            ):
+                ai_result = cls._execute_ai_call(
+                    request_type=AIGenerationLog.RequestType.QUESTION_GENERATION,
                     user=user,
+                    provider=ai_provider,
+                    input_context=built_ctx.context_text,
+                    user_query=f"section_id={section_id}",
+                    retrieved_points=built_ctx.retrieved_metadata,
+                    call_fn=lambda: ai_provider.generate_structured(
+                        system_instruction=SYSTEM_INSTRUCTION,
+                        prompt=structured_prompt.rendered_prompt,
+                        contents_parts=structured_prompt.parts,
+                        response_schema=GeminiQuestionWireSchema,
+                        temperature=0.2,
+                        allow_retry=True,
+                    ),
                 )
-        except AIError as exc:
-            # Фіксуємо помилку нормативної валідації в журналі
-            cls._record_non_llm_log(
-                request_type=AIGenerationLog.RequestType.QUESTION_GENERATION,
-                user=user,
-                provider=ai_provider,
-                status_code=AIGenerationLog.Status.VALIDATION_FAILED,
-                is_successful=False,
-                input_context=built_ctx.context_text,
-                user_query=f"section_id={section_id}",
-                retrieved_points=built_ctx.retrieved_metadata,
-                response_text=ai_result.text,
-                error_type=type(exc).__name__,
-                error_message=str(exc.detail),
-            )
-            raise
+
+                try:
+                    validated = QuestionGenerationValidator.parse_and_validate(
+                        raw_json_text=ai_result.text,
+                        section_id=section.id,
+                        allowed_point_numbers=built_ctx.valid_point_numbers,
+                        context_text=built_ctx.context_text,
+                    )
+
+                    # Додаткова AI-верифікація виконується в межах ТОГО Ж загального дедлайну запиту
+                    if not ai_result.is_mock:
+                        cls._verify_generated_question_with_ai(
+                            ai_provider=ai_provider,
+                            validated=validated,
+                            user=user,
+                        )
+                        latest_log = (
+                            AIGenerationLog.objects.filter(
+                                request_type=AIGenerationLog.RequestType.QUESTION_GENERATION,
+                                user=user if getattr(user, "is_authenticated", False) else None,
+                                is_successful=True,
+                            )
+                            .order_by("-id")
+                            .first()
+                        )
+                        if latest_log is not None:
+                            latest_log.duration_ms = deadline.elapsed_ms()
+                            latest_log.save(update_fields=["duration_ms"])
+                except AIError as exc:
+                    # Фіксуємо фактичну тривалість і причину завершення (таймаут дедлайну, помилка провайдера або валідації)
+                    cls._record_non_llm_log(
+                        request_type=AIGenerationLog.RequestType.QUESTION_GENERATION,
+                        user=user,
+                        provider=ai_provider,
+                        status_code=getattr(exc, "log_status", AIGenerationLog.Status.VALIDATION_FAILED),
+                        is_successful=False,
+                        input_context=built_ctx.context_text,
+                        user_query=f"section_id={section_id}",
+                        retrieved_points=built_ctx.retrieved_metadata,
+                        response_text=ai_result.text,
+                        error_type=type(exc).__name__,
+                        error_message=str(exc.detail),
+                        duration_ms=deadline.elapsed_ms(),
+                    )
+                    raise
 
         with transaction.atomic():
             question = Question.objects.create(
@@ -305,7 +346,8 @@ class GeminiTutorService:
                 raise AIQuestionValidationError(
                     f"Семантична перевірка відхилила питання: {ver_data.reason}"
                 )
-        except AIQuestionValidationError:
+        except AIError:
+            # Не маскуємо типізовані помилки дедлайну (AITimeoutError), лімітів чи недоступності провайдера під помилку схеми
             raise
         except Exception as exc:
             logger.warning("Помилка AI-верифікації питання: %s", exc)
@@ -344,64 +386,80 @@ class GeminiTutorService:
             user, AIGenerationLog.RequestType.EXPLANATION, is_mock=ai_provider.is_mock
         )
 
-        built_ctx: BuiltContext = ContextBuilder.build_explanation_context(
-            question, embedding_provider=embedding_provider
-        )
-        if not built_ctx.sufficient or not built_ctx.context_text:
-            msg = (
-                "У доступному корпусі ПДР не вдалося знайти достатньої нормативної підстави "
-                "для пояснення цього питання."
+        with bind_request_deadline() as deadline:
+            built_ctx: BuiltContext = ContextBuilder.build_explanation_context(
+                question, embedding_provider=embedding_provider
             )
-            cls._record_non_llm_log(
-                request_type=AIGenerationLog.RequestType.EXPLANATION,
-                user=user,
-                provider=ai_provider,
-                status_code=AIGenerationLog.Status.INSUFFICIENT_CONTEXT,
-                is_successful=True,
-                user_query=question.text,
-                response_text=msg,
-            )
-            if return_meta:
-                return {
-                    "explanation": msg,
-                    "citations": [],
-                    "sufficient_context": False,
-                    "is_mock": ai_provider.is_mock,
-                    "provider": ai_provider.provider_name,
-                    "model_name": getattr(ai_provider, "model_name", ""),
-                }
-            return msg
+            if built_ctx.reason == "embedding_timeout":
+                cls._record_non_llm_log(
+                    request_type=AIGenerationLog.RequestType.EXPLANATION,
+                    user=user,
+                    provider=ai_provider,
+                    status_code=AIGenerationLog.Status.TIMEOUT,
+                    is_successful=False,
+                    user_query=question.text,
+                    error_type="AITimeoutError",
+                    error_message="Перевищено загальний дедлайн AI-запиту під час пошуку контексту.",
+                    duration_ms=deadline.elapsed_ms(),
+                )
+                raise AITimeoutError("Перевищено загальний час очікування відповіді від сервісу ШІ.")
 
-        correct_option = question.answers.filter(is_correct=True).first()
-        options_list = [opt.text for opt in question.answers.all()]
-        structured_prompt = PromptBuilder.build_explain_mistake_prompt(
-            context=built_ctx.context_text,
-            question_text=question.text,
-            options=options_list,
-            user_selected_text=selected_option.text,
-            correct_option_text=correct_option.text if correct_option else "Не вказано",
-        )
+            if not built_ctx.sufficient or not built_ctx.context_text:
+                msg = (
+                    "У доступному корпусі ПДР не вдалося знайти достатньої нормативної підстави "
+                    "для пояснення цього питання."
+                )
+                cls._record_non_llm_log(
+                    request_type=AIGenerationLog.RequestType.EXPLANATION,
+                    user=user,
+                    provider=ai_provider,
+                    status_code=AIGenerationLog.Status.INSUFFICIENT_CONTEXT,
+                    is_successful=True,
+                    user_query=question.text,
+                    response_text=msg,
+                    duration_ms=deadline.elapsed_ms(),
+                )
+                if return_meta:
+                    return {
+                        "explanation": msg,
+                        "citations": [],
+                        "sufficient_context": False,
+                        "is_mock": ai_provider.is_mock,
+                        "provider": ai_provider.provider_name,
+                        "model_name": getattr(ai_provider, "model_name", ""),
+                    }
+                return msg
 
-        with AIBudgetGuard.guard_concurrency_and_dedup(
-            user=user,
-            action="explain_mistake",
-            payload_key=f"{question_id}:{selected_option_id}",
-            dedup_repeat=False,
-        ):
-            ai_result = cls._execute_ai_call(
-                request_type=AIGenerationLog.RequestType.EXPLANATION,
-                user=user,
-                provider=ai_provider,
-                input_context=built_ctx.context_text,
-                user_query=question.text,
-                retrieved_points=built_ctx.retrieved_metadata,
-                call_fn=lambda: ai_provider.generate_text(
-                    system_instruction=SYSTEM_INSTRUCTION,
-                    prompt=structured_prompt.rendered_prompt,
-                    contents_parts=structured_prompt.parts,
-                    temperature=0.3,
-                ),
+            correct_option = question.answers.filter(is_correct=True).first()
+            options_list = [opt.text for opt in question.answers.all()]
+            structured_prompt = PromptBuilder.build_explain_mistake_prompt(
+                context=built_ctx.context_text,
+                question_text=question.text,
+                options=options_list,
+                user_selected_text=selected_option.text,
+                correct_option_text=correct_option.text if correct_option else "Не вказано",
             )
+
+            with AIBudgetGuard.guard_concurrency_and_dedup(
+                user=user,
+                action="explain_mistake",
+                payload_key=f"{question_id}:{selected_option_id}",
+                dedup_repeat=False,
+            ):
+                ai_result = cls._execute_ai_call(
+                    request_type=AIGenerationLog.RequestType.EXPLANATION,
+                    user=user,
+                    provider=ai_provider,
+                    input_context=built_ctx.context_text,
+                    user_query=question.text,
+                    retrieved_points=built_ctx.retrieved_metadata,
+                    call_fn=lambda: ai_provider.generate_text(
+                        system_instruction=SYSTEM_INSTRUCTION,
+                        prompt=structured_prompt.rendered_prompt,
+                        contents_parts=structured_prompt.parts,
+                        temperature=0.3,
+                    ),
+                )
 
         citation_check = CitationValidator.validate_response_citations(ai_result.text, built_ctx)
         if citation_check.is_grounded:
@@ -460,79 +518,96 @@ class GeminiTutorService:
             user, AIGenerationLog.RequestType.CONSULTATION, is_mock=ai_provider.is_mock
         )
 
-        built_ctx = ContextBuilder.build_consultation_context(
-            query=clean_query,
-            section_id=section_id,
-            embedding_provider=embedding_provider,
-        )
+        with bind_request_deadline() as deadline:
+            built_ctx = ContextBuilder.build_consultation_context(
+                query=clean_query,
+                section_id=section_id,
+                embedding_provider=embedding_provider,
+            )
 
-        if built_ctx.reason == "embedding_error":
-            cls._record_non_llm_log(
-                request_type=AIGenerationLog.RequestType.CONSULTATION,
-                user=user,
-                provider=ai_provider,
-                status_code=AIGenerationLog.Status.PROVIDER_ERROR,
-                is_successful=False,
+            if built_ctx.reason == "embedding_timeout":
+                cls._record_non_llm_log(
+                    request_type=AIGenerationLog.RequestType.CONSULTATION,
+                    user=user,
+                    provider=ai_provider,
+                    status_code=AIGenerationLog.Status.TIMEOUT,
+                    is_successful=False,
+                    user_query=clean_query,
+                    error_type="AITimeoutError",
+                    error_message="Перевищено загальний дедлайн AI-запиту під час векторного пошуку ПДР.",
+                    duration_ms=deadline.elapsed_ms(),
+                )
+                raise AITimeoutError("Перевищено загальний час очікування відповіді від сервісу ШІ.")
+
+            if built_ctx.reason == "embedding_error":
+                cls._record_non_llm_log(
+                    request_type=AIGenerationLog.RequestType.CONSULTATION,
+                    user=user,
+                    provider=ai_provider,
+                    status_code=AIGenerationLog.Status.PROVIDER_ERROR,
+                    is_successful=False,
+                    user_query=clean_query,
+                    error_type="EmbeddingProviderError",
+                    error_message="Помилка сервісу векторного пошуку ПДР.",
+                    duration_ms=deadline.elapsed_ms(),
+                )
+                raise AIProviderUnavailableError("Сервіс векторного пошуку ПДР тимчасово недоступний.")
+
+            if not built_ctx.sufficient or not built_ctx.context_text:
+                scope_note = "у вибраному розділі ПДР" if section_id else "у доступному корпусі ПДР України"
+                refusal = (
+                    f"У {scope_note} не знайдено достатньої нормативної підстави для відповіді на це запитання. "
+                    "Будь ласка, уточніть формулювання або перевірте інший розділ ПДР."
+                )
+                cls._record_non_llm_log(
+                    request_type=AIGenerationLog.RequestType.CONSULTATION,
+                    user=user,
+                    provider=ai_provider,
+                    status_code=AIGenerationLog.Status.INSUFFICIENT_CONTEXT,
+                    is_successful=True,
+                    user_query=clean_query,
+                    response_text=refusal,
+                    duration_ms=deadline.elapsed_ms(),
+                )
+                if return_meta:
+                    return {
+                        "answer": refusal,
+                        "citations": [],
+                        "sufficient_context": False,
+                        "retrieval_reason": built_ctx.reason,
+                        "is_mock": ai_provider.is_mock,
+                        "provider": ai_provider.provider_name,
+                        "model_name": getattr(ai_provider, "model_name", ""),
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                    }
+                return refusal
+
+            structured_prompt = PromptBuilder.build_consultation_prompt(
                 user_query=clean_query,
-                error_type="EmbeddingProviderError",
-                error_message="Помилка сервісу векторного пошуку ПДР.",
+                context=built_ctx.context_text,
             )
-            raise AIProviderUnavailableError("Сервіс векторного пошуку ПДР тимчасово недоступний.")
 
-        if not built_ctx.sufficient or not built_ctx.context_text:
-            scope_note = "у вибраному розділі ПДР" if section_id else "у доступному корпусі ПДР України"
-            refusal = (
-                f"У {scope_note} не знайдено достатньої нормативної підстави для відповіді на це запитання. "
-                "Будь ласка, уточніть формулювання або перевірте інший розділ ПДР."
-            )
-            cls._record_non_llm_log(
-                request_type=AIGenerationLog.RequestType.CONSULTATION,
+            with AIBudgetGuard.guard_concurrency_and_dedup(
                 user=user,
-                provider=ai_provider,
-                status_code=AIGenerationLog.Status.INSUFFICIENT_CONTEXT,
-                is_successful=True,
-                user_query=clean_query,
-                response_text=refusal,
-            )
-            if return_meta:
-                return {
-                    "answer": refusal,
-                    "citations": [],
-                    "sufficient_context": False,
-                    "retrieval_reason": built_ctx.reason,
-                    "is_mock": ai_provider.is_mock,
-                    "provider": ai_provider.provider_name,
-                    "model_name": getattr(ai_provider, "model_name", ""),
-                    "prompt_tokens": 0,
-                    "completion_tokens": 0,
-                }
-            return refusal
-
-        structured_prompt = PromptBuilder.build_consultation_prompt(
-            user_query=clean_query,
-            context=built_ctx.context_text,
-        )
-
-        with AIBudgetGuard.guard_concurrency_and_dedup(
-            user=user,
-            action="consult",
-            payload_key=f"{section_id}:{clean_query.lower()}",
-            dedup_repeat=False,
-        ):
-            ai_result = cls._execute_ai_call(
-                request_type=AIGenerationLog.RequestType.CONSULTATION,
-                user=user,
-                provider=ai_provider,
-                input_context=built_ctx.context_text,
-                user_query=clean_query,
-                retrieved_points=built_ctx.retrieved_metadata,
-                call_fn=lambda: ai_provider.generate_text(
-                    system_instruction=SYSTEM_INSTRUCTION,
-                    prompt=structured_prompt.rendered_prompt,
-                    contents_parts=structured_prompt.parts,
-                    temperature=0.3,
-                ),
-            )
+                action="consult",
+                payload_key=f"{section_id}:{clean_query.lower()}",
+                dedup_repeat=False,
+            ):
+                ai_result = cls._execute_ai_call(
+                    request_type=AIGenerationLog.RequestType.CONSULTATION,
+                    user=user,
+                    provider=ai_provider,
+                    input_context=built_ctx.context_text,
+                    user_query=clean_query,
+                    retrieved_points=built_ctx.retrieved_metadata,
+                    call_fn=lambda: ai_provider.generate_text(
+                        system_instruction=SYSTEM_INSTRUCTION,
+                        prompt=structured_prompt.rendered_prompt,
+                        contents_parts=structured_prompt.parts,
+                        temperature=0.3,
+                    ),
+                )
 
         citation_check = CitationValidator.validate_response_citations(ai_result.text, built_ctx)
         if citation_check.is_grounded:
