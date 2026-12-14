@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError as PydanticValidationError
 
+from ai_tutor.context_builder import (
+    BuiltContext,
+    expand_provision_code_token,
+    extract_chunk_provision_codes,
+)
 from ai_tutor.exceptions import AIInvalidResponseError, AIQuestionValidationError
-from traffic_rules.models import RulePoint
+from traffic_rules.models import RuleChunk, RulePoint
 
 
 class GeminiAnswerOptionWire(BaseModel):
@@ -75,6 +80,255 @@ class ValidatedGeneratedQuestion:
     parsed: GeneratedQuestionSchema
     rule_point: RulePoint
     normalized_point_number: str
+
+
+@dataclass
+class CitationValidationResult:
+    """Результат перевірки нормативних посилань у згенерованій відповіді моделі."""
+
+    retrieved_codes: list[str] = field(default_factory=list)
+    model_cited_codes: list[str] = field(default_factory=list)
+    verified_citations: list[str] = field(default_factory=list)
+    rejected_out_of_context: list[str] = field(default_factory=list)
+    rejected_nonexistent: list[str] = field(default_factory=list)
+    is_refusal: bool = False
+    is_grounded: bool = False
+
+
+_CITATION_CODE_TOKEN = r"\d{1,2}\.\d{1,2}(?:\.\d{1,2})?"
+_CITATION_SUBITEM_SUFFIX = r"(?:\s*[\(«\"']?[а-яіїєґ][\)\"'»]?)?"
+_CITATION_CHAIN = (
+    rf"{_CITATION_CODE_TOKEN}{_CITATION_SUBITEM_SUFFIX}"
+    rf"(?:\s*(?:,|та|і|й|або|/)\s*{_CITATION_CODE_TOKEN}{_CITATION_SUBITEM_SUFFIX})*"
+)
+_UNIT_AFTER_CODE_RE = re.compile(
+    r"^\s*(?:мм|см|м\b|км|т\b|тонн|кг|л\b|літр|с\b|сек|хв|год|%|проміле|квт)\b",
+    re.I,
+)
+_POINT_CITE_RE = re.compile(
+    rf"(?<![а-яіїєґa-z0-9.])(?:п\.|пп\.|підпункт\w*|пункт\w*)\s*(?:№\s*)?({_CITATION_CHAIN})",
+    re.I,
+)
+_SIGN_CITE_RE = re.compile(
+    rf"(?<![а-яіїєґa-z0-9])(?:дорожн\w+\s+знак\w*|знак\w*|табличк\w*)\s*(?:№\s*)?[«\"']?({_CITATION_CHAIN})",
+    re.I,
+)
+_MARKING_CITE_RE = re.compile(
+    rf"(?<![а-яіїєґa-z0-9])(?:дорожн\w+\s+розмітк\w*|розмітк\w*|ліні\w+(?:\s+розмітки)?)\s*(?:№\s*)?[«\"']?({_CITATION_CHAIN})",
+    re.I,
+)
+_STRUCTURED_SOURCE_RE = re.compile(
+    r"(?:використані\s+норми(?:\s+пдр)?|нормативні\s+джерела|прив'язана\s+норма|\[код(?:и)?)\s*:\s*([^\n\]]+)",
+    re.I,
+)
+_EXTRACT_CODE_RE = re.compile(rf"({_CITATION_CODE_TOKEN})")
+
+_STRONG_REFUSAL_MARKERS = (
+    "немає достатньої нормативної підстави",
+    "немає достатньої підстави",
+    "не знайдено достатньої нормативної підстави",
+    "не вдалося підтвердити наданим нормативним контекстом",
+    "не дає однозначної відповіді",
+    "неможливо надати відповідь",
+    "неможливо відповісти на",
+    "не містить інформації про",
+    "не міститься інформації про",
+    "не містить відомостей про",
+    "не міститься відомостей про",
+    "відсутня інформація про",
+    "відсутні відомості про",
+    "не регулюється наданими",
+    "не встановлює розмір",
+    "поза межами наданого контексту",
+)
+
+_GENERAL_REFUSAL_MARKERS = (
+    "не знайдено",
+    "немає достатньої",
+    "немає інформації",
+    "немає відомостей",
+    "недостатньо відомостей",
+    "недостатньо контексту",
+    "недостатніх підстав",
+    "не містить",
+    "не регулюється",
+    "не встановлено",
+    "відсутня інформація",
+    "відсутні будь-які відомості",
+    "не маю права вигадувати",
+    "не вдалося знайти",
+)
+
+
+class CitationValidator:
+    """
+    Сувора серверна перевірка нормативних посилань у відповідях AI:
+    відокремлює пошукову видачу (retrieved_codes) від фактично використаних
+    моделлю та підтверджених у БД і переданому контексті норм (verified_citations).
+    """
+
+    @staticmethod
+    def extract_model_references(text: str) -> list[tuple[str, str]]:
+        """Повертає список пар (kind, code), де kind in {'point', 'sign', 'marking', 'any'}."""
+        if not text:
+            return []
+
+        found: list[tuple[int, str, str]] = []
+        pattern_specs = (
+            ("point", _POINT_CITE_RE),
+            ("sign", _SIGN_CITE_RE),
+            ("marking", _MARKING_CITE_RE),
+            ("any", _STRUCTURED_SOURCE_RE),
+        )
+        for kind, pattern in pattern_specs:
+            for match in pattern.finditer(text):
+                chain_str = match.group(1)
+                chain_start = match.start(1)
+                for code_m in _EXTRACT_CODE_RE.finditer(chain_str):
+                    code = code_m.group(1)
+                    abs_end = chain_start + code_m.end()
+                    if _UNIT_AFTER_CODE_RE.match(text[abs_end : abs_end + 16]):
+                        continue
+                    found.append((chain_start + code_m.start(), kind, code))
+
+        found.sort(key=lambda item: item[0])
+        deduped: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for _, kind, code in found:
+            key = (kind, code)
+            if key not in seen:
+                seen.add(key)
+                deduped.append(key)
+        return deduped
+
+    @staticmethod
+    def _load_db_sign_and_marking_codes(
+        need_signs: bool,
+        need_markings: bool,
+    ) -> tuple[set[str], set[str]]:
+        db_signs: set[str] = set()
+        db_markings: set[str] = set()
+        sections: list[int] = []
+        if need_signs:
+            sections.append(33)
+        if need_markings:
+            sections.append(34)
+        if not sections:
+            return db_signs, db_markings
+
+        chunk_rows = RuleChunk.objects.filter(
+            document__is_active=True,
+            section__number__in=sections,
+        ).values_list("provision_type", "provision_code", "text", "section__number")
+
+        for prov_type, prov_code, ch_text, sec_num in chunk_rows:
+            _, signs, marks = extract_chunk_provision_codes(prov_type, prov_code, ch_text, sec_num)
+            db_signs.update(signs)
+            db_markings.update(marks)
+        return db_signs, db_markings
+
+    @classmethod
+    def validate_response_citations(
+        cls,
+        text: str,
+        built_ctx: BuiltContext | None = None,
+        *,
+        allowed_codes: list[str] | None = None,
+    ) -> CitationValidationResult:
+        low_text = (text or "").lower()
+        strong_refusal = any(marker in low_text for marker in _STRONG_REFUSAL_MARKERS)
+
+        if built_ctx is not None:
+            retrieved_codes = list(built_ctx.retrieved_codes or built_ctx.cited_codes)
+            if built_ctx.allowed_codes_initialized:
+                ctx_points = set(built_ctx.allowed_point_codes)
+                ctx_signs = set(built_ctx.allowed_sign_codes)
+                ctx_markings = set(built_ctx.allowed_marking_codes)
+            else:
+                expanded: list[str] = []
+                for raw_c in retrieved_codes:
+                    expanded.extend(expand_provision_code_token(raw_c))
+                ctx_points = set(expanded)
+                ctx_signs = set(expanded)
+                ctx_markings = set(expanded)
+        else:
+            retrieved_codes = list(allowed_codes or [])
+            expanded = []
+            for raw_c in retrieved_codes:
+                expanded.extend(expand_provision_code_token(raw_c))
+            ctx_points = set(expanded)
+            ctx_signs = set(expanded)
+            ctx_markings = set(expanded)
+
+        refs = cls.extract_model_references(text or "")
+        model_cited_codes = list(dict.fromkeys(code for _, code in refs))
+        candidate_codes = set(model_cited_codes)
+
+        db_points: set[str] = set()
+        if candidate_codes:
+            db_points = set(
+                RulePoint.objects.filter(
+                    section__document__is_active=True,
+                    number__in=candidate_codes,
+                    is_active=True,
+                ).values_list("number", flat=True)
+            )
+
+        need_signs = any(kind in ("sign", "any") for kind, _ in refs)
+        need_markings = any(kind in ("marking", "any") for kind, _ in refs)
+        db_signs, db_markings = cls._load_db_sign_and_marking_codes(need_signs, need_markings)
+
+        verified: list[str] = []
+        out_of_ctx: list[str] = []
+        nonexistent: list[str] = []
+
+        for kind, code in refs:
+            if kind == "point":
+                in_db = code in db_points
+                in_ctx = in_db and (code in ctx_points)
+            elif kind == "sign":
+                in_db = code in db_signs
+                in_ctx = in_db and (code in ctx_signs)
+            elif kind == "marking":
+                in_db = code in db_markings
+                in_ctx = in_db and (code in ctx_markings)
+            else:
+                in_db = (code in db_points) or (code in db_signs) or (code in db_markings)
+                in_ctx = (
+                    (code in db_points and code in ctx_points)
+                    or (code in db_signs and code in ctx_signs)
+                    or (code in db_markings and code in ctx_markings)
+                )
+
+            if in_db and in_ctx:
+                if code not in verified:
+                    verified.append(code)
+            elif in_db and not in_ctx:
+                if code not in out_of_ctx and code not in verified:
+                    out_of_ctx.append(code)
+            else:
+                if code not in nonexistent and code not in verified:
+                    nonexistent.append(code)
+
+        # Очищуємо out_of_ctx від кодів, які вже були підтверджені іншим типом у контексті
+        out_of_ctx = [c for c in out_of_ctx if c not in verified]
+        nonexistent = [c for c in nonexistent if c not in verified and c not in out_of_ctx]
+
+        is_refusal = strong_refusal or (
+            not verified and any(marker in low_text for marker in _GENERAL_REFUSAL_MARKERS)
+        )
+        if is_refusal:
+            verified = []
+
+        return CitationValidationResult(
+            retrieved_codes=retrieved_codes,
+            model_cited_codes=model_cited_codes,
+            verified_citations=verified,
+            rejected_out_of_context=out_of_ctx,
+            rejected_nonexistent=nonexistent,
+            is_refusal=is_refusal,
+            is_grounded=(not is_refusal) and bool(verified),
+        )
 
 
 def normalize_option_text(text: str) -> str:

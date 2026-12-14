@@ -487,6 +487,46 @@ class MockAIProvider(BaseAIProvider):
     def _extract_codes(context: str) -> list[str]:
         return list(dict.fromkeys(re.findall(r"Пункт\s+(\d+(?:\.\d+)*)", context)))
 
+    @classmethod
+    def _extract_primary_citation_phrase(cls, context: str, prompt: str) -> str:
+        from ai_tutor.context_builder import expand_provision_code_token, extract_chunk_provision_codes
+
+        first_block = re.split(r"\n\n(?:--- Фрагмент #2|\[RAG-фрагмент)", context, maxsplit=1)[0]
+        pt_codes = cls._extract_codes(first_block)
+        if pt_codes:
+            return f"п. {pt_codes[0]}"
+
+        sec_m = re.search(r"Розділ\s+(\d+)", first_block)
+        sec_num = int(sec_m.group(1)) if sec_m else None
+        linked_m = re.search(r"\[Прив'язана норма:\s*([^\]]+)\]", first_block)
+        raw_code_m = re.search(r"Код:\s*([^\s|\]]+)", first_block)
+        prov_code = (linked_m.group(1) if linked_m else (raw_code_m.group(1) if raw_code_m else "")).strip()
+
+        prov_type = "road_sign" if sec_num == 33 else "road_marking" if sec_num == 34 else "section_rule"
+        _, signs, marks = extract_chunk_provision_codes(prov_type, prov_code, first_block, sec_num)
+        if linked_m:
+            expanded_linked = expand_provision_code_token(linked_m.group(1))
+            if sec_num == 33:
+                signs = list(dict.fromkeys([*expanded_linked, *signs]))
+            elif sec_num == 34:
+                marks = list(dict.fromkeys([*expanded_linked, *marks]))
+
+        # Віддаємо перевагу коду з першого фрагмента, який прямо згадано у питанні
+        non_ctx_prompt = re.sub(
+            r"<NORMATIVE_CONTEXT_DATA>.*?</NORMATIVE_CONTEXT_DATA>", "", prompt, flags=re.S
+        )
+        if signs:
+            chosen = next((c for c in signs if c in non_ctx_prompt), signs[0])
+            return f"дорожнім знаком {chosen}"
+        if marks:
+            chosen = next((c for c in marks if c in non_ctx_prompt), marks[0])
+            return f"дорожньою розміткою {chosen}"
+
+        all_pts = cls._extract_codes(context)
+        if all_pts:
+            return f"п. {all_pts[0]}"
+        return ""
+
     def generate_text(
         self,
         *,
@@ -496,26 +536,24 @@ class MockAIProvider(BaseAIProvider):
         max_output_tokens: int = 1200,
     ) -> AIResult:
         context = self._extract_context_block(prompt)
-        codes = self._extract_codes(context)
+        primary_cite = self._extract_primary_citation_phrase(context, prompt)
         lines = [ln.strip() for ln in context.splitlines() if ln.strip() and not ln.startswith("[Розділ")]
         snippet = " ".join(lines[:3])[:450]
 
-        if not context:
+        if not context or not primary_cite:
             answer = (
-                "[Mock-режим] У доступному нормативному контексті ПДР не знайдено "
-                "достатніх підстав для відповіді."
+                "[Mock-режим] У доступному нормативному контексті ПДР немає достатньої нормативної підстави "
+                "для відповіді."
             )
         elif "ПОМИЛК" in prompt.upper() or "<MISTAKE_ANALYSIS>" in prompt:
-            cite = f"пункту {codes[0]} ПДР" if codes else "наданих норм ПДР"
             answer = (
-                f"[Mock-режим] Пояснення сформовано на основі {cite}.\n\n"
+                f"[Mock-режим] Пояснення сформовано згідно з {primary_cite} ПДР України.\n\n"
                 f"Нормативне обґрунтування: {snippet}\n\n"
-                "Зверніть увагу на точні вимоги зазначеного пункту Правил дорожнього руху України."
+                "Зверніть увагу на точні вимоги зазначеного положення Правил дорожнього руху України."
             )
         else:
-            cite_str = ", ".join(f"п. {c}" for c in codes[:3]) if codes else "наданих фрагментів ПДР"
             answer = (
-                f"[Mock-режим] Згідно з {cite_str} ПДР України:\n\n"
+                f"[Mock-режим] Згідно з {primary_cite} ПДР України:\n\n"
                 f"{snippet}\n\n"
                 "Примітка: це детермінована демонстраційна відповідь локального mock-провайдера без виклику Gemini API."
             )

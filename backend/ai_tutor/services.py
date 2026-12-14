@@ -28,7 +28,11 @@ from ai_tutor.providers import (
     get_ai_provider,
 )
 from ai_tutor.throttles import AIBudgetGuard
-from ai_tutor.validators import QuestionGenerationValidator, QuestionVerificationSchema
+from ai_tutor.validators import (
+    CitationValidator,
+    QuestionGenerationValidator,
+    QuestionVerificationSchema,
+)
 from questions.models import AnswerOption, Question
 from traffic_rules.models import RulePoint, RuleSection
 
@@ -135,16 +139,25 @@ class GeminiTutorService:
             error_message=error_message[:1000],
         )
 
+    UNGROUNDED_ANSWER_REFUSAL = (
+        "Відповідь не вдалося підтвердити наданим нормативним контекстом ПДР України. "
+        "Будь ласка, уточніть запитання або оберіть відповідний розділ ПДР для отримання додаткового контексту."
+    )
+
     @staticmethod
-    def _validate_cited_points_in_text(text: str, allowed_codes: list[str]) -> list[str]:
-        """Повертає лише підтверджені в БД коди пунктів/норм із контексту чи відповіді."""
-        mentioned = re.findall(r"(?:п\.|пункт\w*)\s*(\d{1,2}\.\d{1,2}(?:\.\d{1,2})?)", text, re.I)
-        db_valid = set(RulePoint.objects.filter(number__in=mentioned, is_active=True).values_list("number", flat=True))
-        combined = list(allowed_codes)
-        for code in mentioned:
-            if code in db_valid and code not in combined:
-                combined.append(code)
-        return combined
+    def _validate_cited_points_in_text(
+        text: str,
+        allowed_codes: list[str] | BuiltContext,
+    ) -> list[str]:
+        """
+        Повертає ВИКЛЮЧНО фактично використані моделлю нормативні коди,
+        які одночасно існують у БД та були присутні в переданому нормативному контексті.
+        """
+        if isinstance(allowed_codes, BuiltContext):
+            res = CitationValidator.validate_response_citations(text, allowed_codes)
+        else:
+            res = CitationValidator.validate_response_citations(text, allowed_codes=allowed_codes)
+        return res.verified_citations
 
     @classmethod
     def generate_question(cls, section_id, user=None, provider=None, return_meta: bool = False):
@@ -391,12 +404,26 @@ class GeminiTutorService:
                 ),
             )
 
-        citations = cls._validate_cited_points_in_text(ai_result.text, built_ctx.cited_codes)
+        citation_check = CitationValidator.validate_response_citations(ai_result.text, built_ctx)
+        if citation_check.is_grounded:
+            final_explanation = ai_result.text
+            citations = citation_check.verified_citations
+            is_sufficient = True
+        elif citation_check.is_refusal:
+            final_explanation = ai_result.text
+            citations = []
+            is_sufficient = False
+        else:
+            final_explanation = cls.UNGROUNDED_ANSWER_REFUSAL
+            citations = []
+            is_sufficient = False
+
         if return_meta:
             return {
-                "explanation": ai_result.text,
+                "explanation": final_explanation,
                 "citations": citations,
-                "sufficient_context": True,
+                "retrieved_codes": citation_check.retrieved_codes,
+                "sufficient_context": is_sufficient,
                 "link_status": question.link_status,
                 "is_mock": ai_result.is_mock,
                 "provider": ai_result.provider,
@@ -404,7 +431,7 @@ class GeminiTutorService:
                 "prompt_tokens": ai_result.prompt_tokens,
                 "completion_tokens": ai_result.completion_tokens,
             }
-        return ai_result.text
+        return final_explanation
 
     @classmethod
     def consult(
@@ -507,17 +534,31 @@ class GeminiTutorService:
                 ),
             )
 
-        citations = cls._validate_cited_points_in_text(ai_result.text, built_ctx.cited_codes)
+        citation_check = CitationValidator.validate_response_citations(ai_result.text, built_ctx)
+        if citation_check.is_grounded:
+            final_answer = ai_result.text
+            citations = citation_check.verified_citations
+            is_sufficient = True
+        elif citation_check.is_refusal:
+            final_answer = ai_result.text
+            citations = []
+            is_sufficient = False
+        else:
+            final_answer = cls.UNGROUNDED_ANSWER_REFUSAL
+            citations = []
+            is_sufficient = False
+
         if return_meta:
             return {
-                "answer": ai_result.text,
+                "answer": final_answer,
                 "citations": citations,
-                "sufficient_context": True,
-                "retrieval_reason": built_ctx.reason,
+                "retrieved_codes": citation_check.retrieved_codes,
+                "sufficient_context": is_sufficient,
+                "retrieval_reason": built_ctx.reason if is_sufficient else "ungrounded_answer",
                 "is_mock": ai_result.is_mock,
                 "provider": ai_result.provider,
                 "model_name": ai_result.model_name,
                 "prompt_tokens": ai_result.prompt_tokens,
                 "completion_tokens": ai_result.completion_tokens,
             }
-        return ai_result.text
+        return final_answer

@@ -471,3 +471,180 @@ class AITutorAndRAGTests(APITestCase):
             is_successful=True,
         ).latest("created_at")
         self.assertEqual(log.model_name, "gemini-3.5-flash")
+
+
+class CitationValidationTests(APITestCase):
+    """Тести суворої перевірки citations (Задача A)."""
+
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user(
+            email="citations_tester@example.com",
+            password="StrongPassword123!",
+        )
+        self.doc = RuleDocument.objects.create(
+            title="ПДР", document_number="1306", is_active=True, sha256="cite-sha"
+        )
+        self.sec1 = RuleSection.objects.create(
+            document=self.doc, number=1, title="Загальні положення", order=1
+        )
+        self.sec12 = RuleSection.objects.create(
+            document=self.doc, number=12, title="Швидкість руху", order=12
+        )
+        self.sec14 = RuleSection.objects.create(
+            document=self.doc, number=14, title="Обгін", order=14
+        )
+        self.sec34 = RuleSection.objects.create(
+            document=self.doc,
+            number=34,
+            title="Дорожня розмітка",
+            order=34,
+            description="1.1 (вузька суцільна лінія) - поділяє транспортні потоки протилежних напрямків.",
+        )
+
+        self.pt_1_1 = RulePoint.objects.create(
+            section=self.sec1,
+            number="1.1",
+            text="Ці Правила встановлюють єдиний порядок дорожнього руху на всій території України.",
+            order=1,
+        )
+        self.pt_12_4 = RulePoint.objects.create(
+            section=self.sec12,
+            number="12.4",
+            text="У населених пунктах рух транспортних засобів дозволяється із швидкістю не більше 50 км/год.",
+            order=1,
+        )
+        self.pt_14_2 = RulePoint.objects.create(
+            section=self.sec14,
+            number="14.2",
+            text="Перед початком обгону водій повинен переконатися в безпеці маневру та вільній смузі.",
+            order=1,
+        )
+        self.pt_14_6 = RulePoint.objects.create(
+            section=self.sec14,
+            number="14.6",
+            text="Обгін заборонено на перехресті, залізничних переїздах і ближче ніж за 50 м перед пішохідним переходом.",
+            order=2,
+        )
+        call_command("index_traffic_rules", provider="mock", verbosity=0)
+
+    @staticmethod
+    def _mock_gemini_response(text, prompt_tokens=100, completion_tokens=40):
+        return AITutorAndRAGTests._mock_gemini_response(text, prompt_tokens, completion_tokens)
+
+    @override_settings(AI_PROVIDER_MODE="gemini", GEMINI_API_KEY="fake-test-key")
+    @patch("ai_tutor.providers.get_gemini_client")
+    def test_citation_accepts_only_used_point_from_context_not_all_retrieved(self, mock_client_func):
+        """Модель вказує існуючий пункт із контексту; побічні знайдені фрагменти не додаються в citations."""
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = self._mock_gemini_response(
+            "Згідно з п. 14.6 обгін на перехресті та перед пішохідним переходом суворо заборонений."
+        )
+        mock_client_func.return_value = mock_client
+
+        res = GeminiTutorService.consult(
+            user_query="Де заборонено обгін на перехресті і перед пішохідним переходом та як почати обгін?",
+            section_id=self.sec14.id,
+            user=self.user,
+            return_meta=True,
+        )
+        self.assertTrue(res["sufficient_context"])
+        self.assertEqual(res["citations"], ["14.6"])
+        self.assertIn("14.6", res["retrieved_codes"])
+        # Якщо пошук також повернув 14.2, він не повинен автоматично потрапляти в citations
+        self.assertNotIn("14.2", res["citations"])
+
+    @override_settings(AI_PROVIDER_MODE="gemini", GEMINI_API_KEY="fake-test-key")
+    @patch("ai_tutor.providers.get_gemini_client")
+    def test_citation_rejects_existing_db_point_outside_context(self, mock_client_func):
+        """Пункт 12.4 існує в БД, але відсутній у контексті розділу 14 (обгін) — має бути відхилений."""
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = self._mock_gemini_response(
+            "Згідно з п. 12.4 обгін у населених пунктах дозволено зі швидкістю 50 км/год."
+        )
+        mock_client_func.return_value = mock_client
+
+        res = GeminiTutorService.consult(
+            user_query="Коли обгін заборонено на перехресті?",
+            section_id=self.sec14.id,
+            user=self.user,
+            return_meta=True,
+        )
+        self.assertNotIn("12.4", res["citations"])
+        self.assertEqual(res["citations"], [])
+        self.assertFalse(res["sufficient_context"])
+        self.assertIn("не вдалося підтвердити", res["answer"].lower())
+
+    @override_settings(AI_PROVIDER_MODE="gemini", GEMINI_API_KEY="fake-test-key")
+    @patch("ai_tutor.providers.get_gemini_client")
+    def test_citation_rejects_nonexistent_point(self, mock_client_func):
+        """Неіснуючий у БД пункт (п. 99.9) відхиляється, категорична відповідь блокується."""
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = self._mock_gemini_response(
+            "Відповідно до пункту 99.9 ПДР обгін дозволяється на будь-якому перехресті."
+        )
+        mock_client_func.return_value = mock_client
+
+        res = GeminiTutorService.consult(
+            user_query="Коли обгін заборонено на перехресті?",
+            section_id=self.sec14.id,
+            user=self.user,
+            return_meta=True,
+        )
+        self.assertEqual(res["citations"], [])
+        self.assertFalse(res["sufficient_context"])
+
+    @override_settings(AI_PROVIDER_MODE="gemini", GEMINI_API_KEY="fake-test-key")
+    @patch("ai_tutor.providers.get_gemini_client")
+    def test_citation_filters_mixed_valid_out_of_context_and_nonexistent_points(self, mock_client_func):
+        """При переліку кількох пунктів у citations залишаються лише присутні в контексті й БД."""
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = self._mock_gemini_response(
+            "Згідно з пп. 14.2, 12.4 та п. 99.9 перед початком обгону водій повинен переконатися в безпеці."
+        )
+        mock_client_func.return_value = mock_client
+
+        res = GeminiTutorService.consult(
+            user_query="У чому повинен переконатися водій перед початком обгону?",
+            section_id=self.sec14.id,
+            user=self.user,
+            return_meta=True,
+        )
+        self.assertTrue(res["sufficient_context"])
+        self.assertEqual(res["citations"], ["14.2"])
+        self.assertNotIn("12.4", res["citations"])
+        self.assertNotIn("99.9", res["citations"])
+
+    @override_settings(AI_PROVIDER_MODE="gemini", GEMINI_API_KEY="fake-test-key")
+    @patch("ai_tutor.providers.get_gemini_client")
+    def test_citation_does_not_confuse_road_marking_1_1_with_rule_point_1_1(self, mock_client_func):
+        """Якщо в контексті лише розмітка 1.1 (розділ 34), посилання на 'п. 1.1' відхиляється, а 'розмітка 1.1' підтверджується."""
+        mock_client = MagicMock()
+        mock_client_func.return_value = mock_client
+
+        # 1. Хибне посилання на п. 1.1 замість розмітки 1.1
+        mock_client.models.generate_content.return_value = self._mock_gemini_response(
+            "Згідно з п. 1.1 ПДР перетинати суцільну лінію заборонено."
+        )
+        bad_res = GeminiTutorService.consult(
+            user_query="Що означає вузька суцільна лінія розмітки 1.1?",
+            section_id=self.sec34.id,
+            user=self.user,
+            return_meta=True,
+        )
+        self.assertEqual(bad_res["citations"], [])
+        self.assertFalse(bad_res["sufficient_context"])
+
+        cache.clear()
+        # 2. Коректне посилання на розмітку 1.1
+        mock_client.models.generate_content.return_value = self._mock_gemini_response(
+            "Згідно з дорожньою розміткою 1.1 вузька суцільна лінія поділяє транспортні потоки."
+        )
+        ok_res = GeminiTutorService.consult(
+            user_query="Що означає вузька суцільна лінія розмітки 1.1?",
+            section_id=self.sec34.id,
+            user=self.user,
+            return_meta=True,
+        )
+        self.assertTrue(ok_res["sufficient_context"])
+        self.assertEqual(ok_res["citations"], ["1.1"])
