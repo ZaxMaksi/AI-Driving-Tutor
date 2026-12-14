@@ -648,3 +648,259 @@ class CitationValidationTests(APITestCase):
         )
         self.assertTrue(ok_res["sufficient_context"])
         self.assertEqual(ok_res["citations"], ["1.1"])
+
+
+class NumericValidationTests(APITestCase):
+    """Тести числової та одиничної валідації генерації питань (Задача B)."""
+
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user(
+            email="numeric_tester@example.com",
+            password="StrongPassword123!",
+        )
+        self.doc = RuleDocument.objects.create(
+            title="ПДР", document_number="1306", is_active=True, sha256="num-sha"
+        )
+        self.sec12 = RuleSection.objects.create(
+            document=self.doc, number=12, title="Швидкість руху", order=12
+        )
+        self.sec15 = RuleSection.objects.create(
+            document=self.doc, number=15, title="Зупинка і стоянка", order=15
+        )
+        self.sec31 = RuleSection.objects.create(
+            document=self.doc, number=31, title="Технічний стан", order=31
+        )
+
+        self.pt_12_4 = RulePoint.objects.create(
+            section=self.sec12,
+            number="12.4",
+            text=(
+                "У населених пунктах рух транспортних засобів дозволяється із швидкістю не більше 50 км/год.\n"
+                "{Пункт 12.4 із змінами, внесеними згідно з Постановою КМ № 883 від 10.11.2017 }"
+            ),
+            order=1,
+        )
+        self.pt_12_6 = RulePoint.objects.create(
+            section=self.sec12,
+            number="12.6",
+            text=(
+                "Поза населеними пунктами дозволяється рух із швидкістю:\n"
+                "б) транспортним засобам, якими керують водії із стажем до 2 років, — не більше 70 км/год.;\n"
+                "г) іншим транспортним засобам на автомагістралі — не більше 130 км/год."
+            ),
+            order=2,
+        )
+        self.pt_12_7 = RulePoint.objects.create(
+            section=self.sec12,
+            number="12.7",
+            text="Під час буксирування механічних транспортних засобів швидкість не повинна перевищувати 50 км/год.",
+            order=3,
+        )
+        self.pt_15_9 = RulePoint.objects.create(
+            section=self.sec15,
+            number="15.9",
+            text=(
+                "Зупинка забороняється:\n"
+                "г) на пішохідних переходах і ближче 10 м від них з обох боків;\n"
+                "є) ближче 30 м від посадкових майданчиків для зупинки маршрутних транспортних засобів."
+            ),
+            order=1,
+        )
+        self.pt_31_4_5 = RulePoint.objects.create(
+            section=self.sec31,
+            number="31.4.5",
+            text="Легкові автомобілі повинні мати залишкову висоту малюнка протектора шини не менше 1,6 мм.",
+            order=1,
+        )
+
+    def _section_12_context(self) -> tuple[str, list[str]]:
+        ctx = (
+            f"Пункт 12.4: {self.pt_12_4.text}\n\n"
+            f"Пункт 12.6: {self.pt_12_6.text}\n\n"
+            f"Пункт 12.7: {self.pt_12_7.text}"
+        )
+        return ctx, ["12.4", "12.6", "12.7"]
+
+    def test_number_present_in_target_clause_and_formatting_variants_accepted(self):
+        """Число присутнє у потрібному пункті (зокрема різні формати запису 1,6 мм / 1.6 міліметра)."""
+        from ai_tutor.validators import QuestionGenerationValidator
+
+        ctx, allowed = self._section_12_context()
+        payload_12_4 = json.dumps(
+            {
+                "text": "Яка максимальна швидкість руху дозволена у населених пунктах України?",
+                "explanation": "Згідно з п. 12.4 у населених пунктах дозволено рух не більше 50 км/год.",
+                "rule_point_number": "12.4",
+                "answers": [
+                    {"text": "Не більше 50 кілометрів на годину", "is_correct": True},
+                    {"text": "Не більше 70 км/год", "is_correct": False},
+                    {"text": "Не більше 90 км/год", "is_correct": False},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        validated = QuestionGenerationValidator.parse_and_validate(
+            raw_json_text=payload_12_4,
+            section_id=self.sec12.id,
+            allowed_point_numbers=allowed,
+            context_text=ctx,
+        )
+        self.assertEqual(validated.normalized_point_number, "12.4")
+
+        # Варіант форматування десяткового дробу з крапкою замість коми (1.6 міліметра == 1,6 мм)
+        payload_31 = json.dumps(
+            {
+                "text": "Яка мінімальна залишкова висота малюнка протектора шини легкового автомобіля?",
+                "explanation": "Згідно з пунктом 31.4.5 залишкова висота малюнка протектора не менше 1.6 мм.",
+                "rule_point_number": "31.4.5",
+                "answers": [
+                    {"text": "1.6 міліметра", "is_correct": True},
+                    {"text": "0.8 міліметра", "is_correct": False},
+                    {"text": "2.5 міліметра", "is_correct": False},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        val_31 = QuestionGenerationValidator.parse_and_validate(
+            raw_json_text=payload_31,
+            section_id=self.sec31.id,
+            allowed_point_numbers=["31.4.5"],
+            context_text=f"Пункт 31.4.5: {self.pt_31_4_5.text}",
+        )
+        self.assertEqual(val_31.normalized_point_number, "31.4.5")
+
+    def test_number_present_only_in_neighbor_clause_rejected(self):
+        """Число 130 км/год є у сусідньому п. 12.6 у контексті розділу, але для п. 12.4 має відхилятися."""
+        from ai_tutor.exceptions import AIQuestionValidationError
+        from ai_tutor.validators import QuestionGenerationValidator
+
+        ctx, allowed = self._section_12_context()
+        bad_neighbor_payload = json.dumps(
+            {
+                "text": "Яка максимальна швидкість руху дозволена у населених пунктах за п. 12.4?",
+                "explanation": "У населених пунктах за п. 12.4 дозволено рухатися зі швидкістю 130 км/год.",
+                "rule_point_number": "12.4",
+                "answers": [
+                    {"text": "130 км/год", "is_correct": True},
+                    {"text": "50 км/год", "is_correct": False},
+                    {"text": "70 км/год", "is_correct": False},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        with self.assertRaises(AIQuestionValidationError):
+            QuestionGenerationValidator.parse_and_validate(
+                raw_json_text=bad_neighbor_payload,
+                section_id=self.sec12.id,
+                allowed_point_numbers=allowed,
+                context_text=ctx,
+            )
+
+    def test_number_in_multiple_provisions_with_different_meaning_rejected(self):
+        """Число присутнє в кількох пунктах або підпунктах із різним змістом — підміна відхиляється."""
+        from ai_tutor.exceptions import AIQuestionValidationError
+        from ai_tutor.validators import QuestionGenerationValidator
+
+        # 1. Підміна між підпунктами 15.9: питають про пішохідний перехід (10 м), а правильним ставлять 30 м (зупинка МТЗ)
+        bad_subclause_payload = json.dumps(
+            {
+                "text": "На якій відстані від пішохідного переходу забороняється зупинка транспортних засобів?",
+                "explanation": "Згідно з п. 15.9 зупинка біля пішохідного переходу заборонена ближче 30 м.",
+                "rule_point_number": "15.9",
+                "answers": [
+                    {"text": "Ближче 30 м", "is_correct": True},
+                    {"text": "Ближче 10 м", "is_correct": False},
+                    {"text": "Ближче 15 м", "is_correct": False},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        with self.assertRaises(AIQuestionValidationError):
+            QuestionGenerationValidator.parse_and_validate(
+                raw_json_text=bad_subclause_payload,
+                section_id=self.sec15.id,
+                allowed_point_numbers=["15.9"],
+                context_text=f"Пункт 15.9: {self.pt_15_9.text}",
+            )
+
+        # 2. Підміна між пунктами 12.4 та 12.7 (обидва мають '50 км/год', але 12.7 про буксирування, а 12.4 про населені пункти)
+        ctx, allowed = self._section_12_context()
+        bad_cross_meaning_payload = json.dumps(
+            {
+                "text": "Яка максимальна швидкість дозволена під час буксирування механічних транспортних засобів?",
+                "explanation": "Згідно з п. 12.4 під час буксирування дозволено не більше 50 км/год.",
+                "rule_point_number": "12.4",
+                "answers": [
+                    {"text": "Не більше 50 км/год", "is_correct": True},
+                    {"text": "Не більше 70 км/год", "is_correct": False},
+                    {"text": "Не більше 90 км/год", "is_correct": False},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        with self.assertRaises(AIQuestionValidationError):
+            QuestionGenerationValidator.parse_and_validate(
+                raw_json_text=bad_cross_meaning_payload,
+                section_id=self.sec12.id,
+                allowed_point_numbers=allowed,
+                context_text=ctx,
+            )
+
+    def test_matching_number_with_wrong_unit_rejected(self):
+        """Значення '50' збігається з п. 12.4 ('50 км/год'), але одиниця вимірювання інша (м, с, %) — відхиляється."""
+        from ai_tutor.exceptions import AIQuestionValidationError
+        from ai_tutor.validators import QuestionGenerationValidator
+
+        ctx, allowed = self._section_12_context()
+        for wrong_unit_answer in ("50 м", "50 секунд", "50 %"):
+            payload = json.dumps(
+                {
+                    "text": "Яка норма встановлена для руху транспортних засобів у населених пунктах?",
+                    "explanation": f"У населених пунктах за п. 12.4 встановлено норму {wrong_unit_answer}.",
+                    "rule_point_number": "12.4",
+                    "answers": [
+                        {"text": wrong_unit_answer, "is_correct": True},
+                        {"text": "60 км/год", "is_correct": False},
+                        {"text": "70 км/год", "is_correct": False},
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            with self.subTest(wrong_unit=wrong_unit_answer):
+                with self.assertRaises(AIQuestionValidationError):
+                    QuestionGenerationValidator.parse_and_validate(
+                        raw_json_text=payload,
+                        section_id=self.sec12.id,
+                        allowed_point_numbers=allowed,
+                        context_text=ctx,
+                    )
+
+    def test_number_absent_from_entire_context_rejected(self):
+        """Значення (напр., 180 км/год або номер постанови 883 з примітки) відсутнє у нормі — відхиляється."""
+        from ai_tutor.exceptions import AIQuestionValidationError
+        from ai_tutor.validators import QuestionGenerationValidator
+
+        ctx, allowed = self._section_12_context()
+        for absent_ans in ("180 км/год", "883 км/год"):
+            payload = json.dumps(
+                {
+                    "text": "Яка максимальна швидкість руху дозволена у населених пунктах?",
+                    "explanation": f"У населених пунктах дозволяється рух зі швидкістю {absent_ans}.",
+                    "rule_point_number": "12.4",
+                    "answers": [
+                        {"text": absent_ans, "is_correct": True},
+                        {"text": "50 км/год", "is_correct": False},
+                        {"text": "70 км/год", "is_correct": False},
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            with self.subTest(absent=absent_ans):
+                with self.assertRaises(AIQuestionValidationError):
+                    QuestionGenerationValidator.parse_and_validate(
+                        raw_json_text=payload,
+                        section_id=self.sec12.id,
+                        allowed_point_numbers=allowed,
+                        context_text=ctx,
+                    )

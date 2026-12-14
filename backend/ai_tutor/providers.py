@@ -595,13 +595,26 @@ class MockAIProvider(BaseAIProvider):
             )
 
         point_num = codes[0] if codes else ""
-        # Беремо перший змістовний рядок норми з контексту
-        rule_lines = [
-            ln.strip()
-            for ln in context.splitlines()
-            if ln.strip() and not ln.startswith("[Розділ") and not ln.startswith("{")
-        ]
-        fact = rule_lines[0][:220] if rule_lines else "Водій зобов'язаний дотримуватися вимог ПДР України."
+        # Беремо змістовний рядок саме обраного пункту ПДР без заголовка розділу та редакційних приміток
+        point_prefix = f"Пункт {point_num}:" if point_num else ""
+        matched_line = ""
+        if point_prefix:
+            for ln in context.splitlines():
+                stripped = ln.strip()
+                if stripped.startswith(point_prefix):
+                    matched_line = stripped[len(point_prefix) :].strip()
+                    break
+        if not matched_line:
+            rule_lines = [
+                ln.strip()
+                for ln in context.splitlines()
+                if ln.strip()
+                and not ln.startswith("[Розділ")
+                and not ln.startswith("Розділ ")
+                and not ln.startswith("{")
+            ]
+            matched_line = rule_lines[0] if rule_lines else ""
+        fact = matched_line[:220] if matched_line else "Водій зобов'язаний дотримуватися вимог ПДР України."
 
         payload = {
             "text": f"[Mock-режим] Яке правило встановлює пункт {point_num} ПДР України щодо наведеної дорожньої норми?",

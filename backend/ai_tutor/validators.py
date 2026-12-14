@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError as PydanticValidationError
 
@@ -336,37 +337,225 @@ def normalize_option_text(text: str) -> str:
     return collapsed.strip(" .!?;:")
 
 
-def _extract_numeric_claims(text: str) -> list[str]:
-    """Виділяє вимірювані числові норми (км/год, м, мм, см, т, %) для перевірки за контекстом."""
-    patterns = [
-        r"\b(\d+(?:[.,]\d+)?)\s*(?:км/год|км\\год|м\b|мм\b|см\b|т\b|%)",
-    ]
-    claims: list[str] = []
-    low = text.lower()
-    for pat in patterns:
-        for m in re.finditer(pat, low):
-            claims.append(m.group(0).replace(" ", ""))
-    return list(dict.fromkeys(claims))
+@dataclass(frozen=True)
+class NumericFact:
+    """Нормалізоване числове твердження з канонічною одиницею вимірювання (якщо вона є)."""
+
+    value: Decimal
+    unit: str | None
+    raw: str
 
 
-def _normalize_numeric_token(claim: str) -> str:
-    return claim.replace(",", ".").replace(" ", "").lower()
+_EDITORIAL_NOTE_RE = re.compile(r"\{[^{}]*\}")
+_PROVISION_REF_MASK_RE = re.compile(
+    r"(?<![а-яіїєґa-z0-9.])"
+    r"(?:п\.|пп\.|підпункт\w*|пункт\w*|дорожн\w+\s+знак\w*|знак\w*|табличк\w*|дорожн\w+\s+розмітк\w*|розмітк\w*|ліні\w+)"
+    r"\s*(?:№\s*)?[«\"']?\d{1,2}\.\d{1,2}(?:\.\d{1,2})?"
+    r"(?:\s*(?:[-–,]|та|і|й|або)\s*\d{1,2}\.\d{1,2}(?:\.\d{1,2})?)*",
+    re.I,
+)
+_CROSS_REF_POINT_RE = re.compile(
+    r"(?<![а-яіїєґa-z0-9.])(?:п\.|пп\.|підпункт\w*|пункт\w*)\s*(\d{1,2}\.\d{1,2}(?:\.\d{1,2})?)",
+    re.I,
+)
+
+# Важливо: довші та складені одиниці стоять перед короткими ('км/год' перед 'км' і 'год'; 'мм'/'см' перед 'м')
+_UNIT_SPECS: tuple[tuple[str, str], ...] = (
+    ("km_h", r"км\s*[/\\]\s*год\.?|км\s*[/\\]\s*г\.?|кілометр\w*\s+(?:на|за)\s+годин\w*"),
+    ("cm3", r"см[³3]\b|куб\.?\s*см\.?|кубічн\w*\s+сантиметр\w*"),
+    ("mm", r"мм\.?(?![а-яіїєґ0-9])|міліметр\w*"),
+    ("cm", r"см\.?(?![а-яіїєґ0-9³3])|сантиметр\w*"),
+    ("km", r"км\.?(?![а-яіїєґ0-9/\\])|кілометр\w*"),
+    ("m", r"м\.?(?![а-яіїєґ0-9/\\³3])|метр\w*"),
+    ("s", r"сек\.?(?![а-яіїєґ0-9])|секунд\w*|с\.?(?![а-яіїєґ0-9³3])"),
+    ("min", r"хв\.?(?![а-яіїєґ0-9])|хвилин\w*"),
+    ("h", r"годин\w*|год\.?(?![а-яіїєґ0-9])"),
+    ("day", r"діб\b|доб[аиуі]\b|дн(?:і|ів|ям|ями|ях)\b|день\b"),
+    ("year", r"рок(?:ів|и|у|ам|ами|ах)\b|рік\b|р\.(?![а-яіїєґ0-9])"),
+    ("percent", r"%|відсотк\w*|відсоток\b|процент\w*"),
+    ("kg", r"кг\.?(?![а-яіїєґ0-9])|кілограм\w*"),
+    ("t", r"тонн\w*|т\.?(?![а-яіїєґ0-9])"),
+    ("l", r"літр\w*|л\.?(?![а-яіїєґ0-9])"),
+    ("kw", r"квт\.?(?![а-яіїєґ0-9])|кіловат\w*"),
+    ("deg", r"°|градус\w*"),
+    ("promille", r"‰|проміле\b"),
+)
+
+_COMBINED_UNIT_PATTERN = "|".join(f"(?P<u_{name}>{pat})" for name, pat in _UNIT_SPECS)
+_UNIT_ONLY_RE = re.compile(rf"^(?:{_COMBINED_UNIT_PATTERN})$", re.I)
+
+_NUM_TOKEN_PATTERN = r"\d{1,3}(?:[\s\u00a0]\d{3})+|\d+(?:[.,]\d+)?"
+_MEASURED_EXPR_RE = re.compile(
+    rf"(?<!\d)(?:від\s+)?(?P<n1>{_NUM_TOKEN_PATTERN})"
+    rf"(?:\s*(?P<sep>[-–—]|до|і|та|,)\s*(?P<n2>{_NUM_TOKEN_PATTERN}))?"
+    rf"\s*(?P<unit>{_COMBINED_UNIT_PATTERN})",
+    re.I,
+)
+_WORD_NUMERALS: tuple[tuple[str, Decimal], ...] = (
+    (r"(?:один|одного|одній|однієї|одному|кожний|кожного|кожну)", Decimal("1")),
+    (r"(?:два|дві|двох|двом)", Decimal("2")),
+    (r"(?:три|трьох|трьом)", Decimal("3")),
+    (r"(?:чотири|чотирьох)", Decimal("4")),
+    (r"(?:п'ять|п'яти)", Decimal("5")),
+    (r"(?:шість|шести)", Decimal("6")),
+    (r"(?:десять|десяти)", Decimal("10")),
+)
+_WORD_MEASURED_RE = re.compile(
+    rf"\b(?P<word>{'|'.join(pat for pat, _ in _WORD_NUMERALS)})\s+(?P<unit>{_COMBINED_UNIT_PATTERN})",
+    re.I,
+)
+_BARE_NUM_RE = re.compile(rf"(?<![\d.])({_NUM_TOKEN_PATTERN})(?![\d.])")
+
+_QUESTION_UNIT_HINTS: tuple[tuple[str, str], ...] = (
+    ("km_h", r"км\s*[/\\]\s*год|кілометр\w*\s+(?:на|за)\s+годин"),
+    ("mm", r"\bмм\b|міліметр"),
+    ("cm3", r"см[³3]|куб\.?\s*см|кубічн\w*\s+сантиметр"),
+    ("cm", r"\bсм\b|сантиметр"),
+    ("km", r"\bкм\b(?![\s/\\]*год)|кілометр\w*(?!\s+(?:на|за)\s+годин)"),
+    ("m", r"\bметр\w*|\bу\s+м\b"),
+    ("s", r"\bсекунд\w*|\bсек\b"),
+    ("min", r"\bхвилин\w*|\bхв\b"),
+    ("h", r"\bгодин\w*"),
+    ("year", r"\bрок(?:ів|и|у)\b|\bрік\b"),
+    ("percent", r"%|відсотк|процент"),
+    ("kg", r"\bкілограм\w*|\bкг\b"),
+    ("t", r"\bтонн\w*"),
+    ("l", r"\bлітр\w*"),
+    ("kw", r"\bкіловат\w*|\bквт\b"),
+    ("deg", r"градус"),
+    ("promille", r"проміле|‰"),
+)
 
 
-def _extract_stems(text: str) -> set[str]:
+def _parse_decimal_token(raw_num: str) -> Decimal | None:
+    cleaned = re.sub(r"[\s\u00a0]+", "", (raw_num or "")).replace(",", ".")
+    try:
+        val = Decimal(cleaned)
+    except InvalidOperation:
+        return None
+    normalized = val.normalize()
+    # Decimal('50').normalize() -> Decimal('5E+1'), тому приводимо через фіксований формат без зайвих нулів
+    text = format(val, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return Decimal(text or "0")
+
+
+def _canonical_unit_from_match(unit_text: str) -> str | None:
+    m = _UNIT_ONLY_RE.match((unit_text or "").strip())
+    if not m:
+        return None
+    for key, val in m.groupdict().items():
+        if val is not None and key.startswith("u_"):
+            return key[2:]
+    return None
+
+
+def _prepare_text_for_numeric_scan(text: str) -> str:
+    without_notes = _EDITORIAL_NOTE_RE.sub(" ", text or "")
+    return _PROVISION_REF_MASK_RE.sub(" ", without_notes)
+
+
+def extract_numeric_facts(text: str, *, include_word_numerals: bool = False) -> list[NumericFact]:
+    """
+    Виділяє числові факти разом із канонічною одиницею вимірювання (або unit=None для голих чисел),
+    враховуючи діапазони ('4-6 м', 'від 4 до 6 м'), десяткові роздільники ('1,6' / '1.6') та розряди ('3 500').
+    """
+    cleaned = _prepare_text_for_numeric_scan(text)
+    facts: list[NumericFact] = []
+    covered_spans: list[tuple[int, int]] = []
+
+    for m in _MEASURED_EXPR_RE.finditer(cleaned):
+        unit = _canonical_unit_from_match(m.group("unit"))
+        v1 = _parse_decimal_token(m.group("n1"))
+        if v1 is not None and unit is not None:
+            facts.append(NumericFact(value=v1, unit=unit, raw=m.group(0).strip()))
+        if m.group("n2"):
+            v2 = _parse_decimal_token(m.group("n2"))
+            if v2 is not None and unit is not None:
+                facts.append(NumericFact(value=v2, unit=unit, raw=m.group(0).strip()))
+        covered_spans.append((m.start(), m.end()))
+
+    if include_word_numerals:
+        for m in _WORD_MEASURED_RE.finditer(cleaned):
+            unit = _canonical_unit_from_match(m.group("unit"))
+            word_low = m.group("word").lower()
+            if unit is None:
+                continue
+            for pat, dec_val in _WORD_NUMERALS:
+                if re.fullmatch(pat, word_low):
+                    facts.append(NumericFact(value=dec_val, unit=unit, raw=m.group(0).strip()))
+                    break
+
+    for m in _BARE_NUM_RE.finditer(cleaned):
+        pos_s, pos_e = m.span(1)
+        if any(cs <= pos_s and pos_e <= ce for cs, ce in covered_spans):
+            continue
+        val = _parse_decimal_token(m.group(1))
+        if val is not None:
+            facts.append(NumericFact(value=val, unit=None, raw=m.group(1).strip()))
+
+    deduped: list[NumericFact] = []
+    seen: set[tuple[Decimal, str | None]] = set()
+    for f in facts:
+        key = (f.value, f.unit)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(f)
+    return deduped
+
+
+def _infer_single_question_unit(question_text: str) -> str | None:
+    cleaned = _prepare_text_for_numeric_scan(question_text).lower()
+    matched_units: list[str] = []
+    for unit_code, pat in _QUESTION_UNIT_HINTS:
+        if re.search(pat, cleaned, flags=re.I) and unit_code not in matched_units:
+            matched_units.append(unit_code)
+    return matched_units[0] if len(matched_units) == 1 else None
+
+
+def _extract_stems(text: str, *, distinctive_only: bool = False) -> set[str]:
     stop = {
         "який", "яка", "яке", "які", "що", "як", "чи", "для", "при", "під",
         "час", "згідно", "пдр", "україни", "пункт", "пункту", "водій", "водію",
         "правило", "правил", "відповідно", "дорожнього", "руху", "транспортного",
-        "засобу", "дозволено", "заборонено", "повинен",
+        "засобу", "засобів", "дозволено", "дозволяється", "заборонено", "забороняється",
+        "повинен", "повинна", "повинні", "можна", "треба", "цього", "цих",
     }
-    words = re.findall(r"[а-яіїєґa-z0-9]+", text.lower())
+    if distinctive_only:
+        stop |= {
+            "швидкість", "швидкості", "швидкістю", "відстань", "відстані",
+            "максимальна", "максимальною", "мінімальна", "мінімальною",
+            "більше", "більш", "менше", "менш", "ближче", "далі", "межах",
+            "становить", "складає", "скільки", "якою", "якій", "якому",
+            "метр", "метра", "метрів", "кілометрів", "годину", "секунд",
+            "хвилин", "відсотків", "тонн", "кілограмів", "міліметрів",
+        }
+    cleaned = _EDITORIAL_NOTE_RE.sub(" ", text or "")
+    words = re.findall(r"[а-яіїєґa-z0-9]+", cleaned.lower())
     stems: set[str] = set()
     for w in words:
-        if w in stop or len(w) < 4:
+        if w.isdigit() or w in stop or len(w) < 4:
             continue
-        stems.add(w[:5] if len(w) >= 6 else w[:4])
+        stem = w[:5] if len(w) >= 6 else w[:4]
+        if distinctive_only and stem in {"швидк", "відст", "макси", "мінім", "транс", "дорож"}:
+            continue
+        stems.add(stem)
     return stems
+
+
+def _split_normative_subclauses(point_text: str) -> list[str]:
+    """Розбиває пункт ПДР з підпунктами (а), б), ...) або окремими абзацами/реченнями на смислові положення."""
+    cleaned = _EDITORIAL_NOTE_RE.sub(" ", point_text or "").strip()
+    paragraphs = [p.strip() for p in re.split(r"\n+", cleaned) if p.strip()]
+    clauses: list[str] = []
+    for para in paragraphs:
+        if len(paragraphs) == 1:
+            sents = [s.strip() for s in re.split(r"(?<=[.;])\s+", para) if s.strip()]
+            clauses.extend(sents if len(sents) > 1 else [para])
+        else:
+            clauses.append(para)
+    return clauses or [cleaned]
 
 
 class QuestionGenerationValidator:
@@ -447,25 +636,26 @@ class QuestionGenerationValidator:
                 f"Пункт ПДР '{point_number}' не входив до наданого нормативного контексту."
             )
 
-        # 4. Перевірка узгодженості відповіді з контекстом ПДР (числові факти + змістовний зв'язок)
+        # 4. Визначення суворої нормативної підстави питання (конкретний пункт + лише явно пов'язані ним норми)
         correct_text = correct_answers[0].text
-        authoritative_text = f"{rule_point.text}\n{context_text}"
-        auth_norm_num = _normalize_numeric_token(authoritative_text)
-        auth_digits = set(re.findall(r"\b\d+(?:[.,]\d+)?\b", authoritative_text.replace(",", ".")))
-
-        for claim in _extract_numeric_claims(correct_text):
-            norm_claim = _normalize_numeric_token(claim)
-            num_only = re.match(r"\d+(?:\.\d+)?", norm_claim)
-            num_str = num_only.group(0) if num_only else ""
-            if norm_claim not in auth_norm_num and num_str not in auth_digits:
-                raise AIQuestionValidationError(
-                    f"Правильна відповідь містить числову норму '{claim}', не підтверджену пунктом {point_number} ПДР."
-                )
+        authoritative_points = cls._resolve_authoritative_points(
+            primary_point=rule_point,
+            question_text=parsed.text,
+            explanation_text=parsed.explanation,
+            allowed_point_numbers=allowed_point_numbers,
+        )
+        cls._validate_numeric_consistency(
+            parsed=parsed,
+            correct_text=correct_text,
+            primary_point=rule_point,
+            authoritative_points=authoritative_points,
+        )
 
         # Перевірка семантичної/лексичної спорідненості з пунктом (якщо це не mock-шаблон)
         if not parsed.text.startswith("[Mock-режим]"):
+            auth_combined_text = "\n".join(pt.text for pt in authoritative_points)
             q_stems = _extract_stems(f"{parsed.text} {correct_text}")
-            p_stems = _extract_stems(rule_point.text)
+            p_stems = _extract_stems(auth_combined_text)
             overlap = q_stems & p_stems
             if len(overlap) < 1 and len(p_stems) >= 3:
                 raise AIQuestionValidationError(
@@ -477,3 +667,211 @@ class QuestionGenerationValidator:
             rule_point=rule_point,
             normalized_point_number=point_number,
         )
+
+    @staticmethod
+    def _resolve_authoritative_points(
+        *,
+        primary_point: RulePoint,
+        question_text: str,
+        explanation_text: str,
+        allowed_point_numbers: list[str] | None,
+    ) -> list[RulePoint]:
+        """
+        Формує нормативну підставу конкретного питання:
+        сам заявлений пункт ПДР + ЛИШЕ ті пункти, на які є пряме нормативне відсилання
+        у тексті самого primary_point (без редакційних приміток) І які водночас присутні
+        в дозволеному контексті та явно згадані в питанні/поясненні.
+        Сусідні пункти розділу ніколи не додаються автоматично.
+        """
+        points = [primary_point]
+        clean_primary = _EDITORIAL_NOTE_RE.sub(" ", primary_point.text or "")
+        cross_refs_in_rule = {
+            m.group(1)
+            for m in _CROSS_REF_POINT_RE.finditer(clean_primary)
+            if m.group(1) != primary_point.number
+        }
+        if not cross_refs_in_rule:
+            return points
+
+        mentioned_by_ai = {
+            m.group(1)
+            for m in _CROSS_REF_POINT_RE.finditer(f"{question_text}\n{explanation_text}")
+        }
+        linked_codes = cross_refs_in_rule & mentioned_by_ai
+        if allowed_point_numbers is not None:
+            linked_codes &= set(allowed_point_numbers)
+
+        if linked_codes:
+            extra_pts = list(
+                RulePoint.objects.filter(
+                    section__document_id=primary_point.section.document_id,
+                    number__in=linked_codes,
+                    is_active=True,
+                )
+            )
+            points.extend(extra_pts)
+        return points
+
+    @classmethod
+    def _validate_numeric_consistency(
+        cls,
+        *,
+        parsed: GeneratedQuestionSchema,
+        correct_text: str,
+        primary_point: RulePoint,
+        authoritative_points: list[RulePoint],
+    ) -> None:
+        """
+        Перевіряє числові значення та одиниці вимірювання строго відносно нормативної підстави питання
+        (без використання сусідніх пунктів розділу) та захищає від підміни змісту між різними положеннями.
+        """
+        auth_text = "\n".join(pt.text for pt in authoritative_points)
+        auth_facts = extract_numeric_facts(auth_text, include_word_numerals=True)
+        auth_measured_pairs: set[tuple[Decimal, str]] = {
+            (f.value, f.unit) for f in auth_facts if f.unit is not None
+        }
+        auth_all_values: set[Decimal] = {f.value for f in auth_facts}
+
+        answer_facts = extract_numeric_facts(correct_text, include_word_numerals=False)
+        inferred_q_unit = _infer_single_question_unit(parsed.text)
+
+        for claim in answer_facts:
+            if claim.unit is not None:
+                if (claim.value, claim.unit) not in auth_measured_pairs:
+                    raise AIQuestionValidationError(
+                        f"Правильна відповідь містить числову норму '{claim.raw}', "
+                        f"яка (з урахуванням одиниці вимірювання) не підтверджується пунктом {primary_point.number} ПДР."
+                    )
+                cls._verify_numeric_meaning_alignment(
+                    parsed=parsed,
+                    claim_value=claim.value,
+                    claim_unit=claim.unit,
+                    claim_raw=claim.raw,
+                    primary_point=primary_point,
+                    authoritative_points=authoritative_points,
+                )
+            else:
+                if inferred_q_unit is not None and auth_measured_pairs:
+                    if (claim.value, inferred_q_unit) not in auth_measured_pairs:
+                        raise AIQuestionValidationError(
+                            f"Числове значення '{claim.raw}' не відповідає одиниці вимірювання або нормі пункту {primary_point.number} ПДР."
+                        )
+                    cls._verify_numeric_meaning_alignment(
+                        parsed=parsed,
+                        claim_value=claim.value,
+                        claim_unit=inferred_q_unit,
+                        claim_raw=claim.raw,
+                        primary_point=primary_point,
+                        authoritative_points=authoritative_points,
+                    )
+                elif claim.value not in auth_all_values:
+                    raise AIQuestionValidationError(
+                        f"Правильна відповідь містить число '{claim.raw}', відсутнє у пункті {primary_point.number} ПДР."
+                    )
+
+        # Також перевіряємо вимірювані числа у поясненні (за винятком чисел зі свідомо неправильних дистракторів)
+        distractor_measured: set[tuple[Decimal, str]] = set()
+        for opt in parsed.answers:
+            if not opt.is_correct:
+                for df in extract_numeric_facts(opt.text):
+                    if df.unit is not None:
+                        distractor_measured.add((df.value, df.unit))
+
+        for exp_claim in extract_numeric_facts(parsed.explanation):
+            if exp_claim.unit is not None:
+                pair = (exp_claim.value, exp_claim.unit)
+                if pair not in auth_measured_pairs and pair not in distractor_measured:
+                    raise AIQuestionValidationError(
+                        f"Пояснення містить непідтверджену числову норму '{exp_claim.raw}' поза межами пункту {primary_point.number} ПДР."
+                    )
+
+    @staticmethod
+    def _verify_numeric_meaning_alignment(
+        *,
+        parsed: GeneratedQuestionSchema,
+        claim_value: Decimal,
+        claim_unit: str,
+        claim_raw: str,
+        primary_point: RulePoint,
+        authoritative_points: list[RulePoint],
+    ) -> None:
+        """
+        Запобігає хибним збігам, коли число присутнє в кількох підпунктах або сусідніх пунктах з іншим змістом
+        (наприклад, 30 м для зупинки маршруток замість 10 м для пішохідного переходу в п. 15.9,
+        або 50 км/год при буксируванні замість 50 км/год у населених пунктах за п. 12.4).
+        """
+        if parsed.text.startswith("[Mock-режим]"):
+            return
+
+        q_distinct_stems = _extract_stems(parsed.text, distinctive_only=True)
+        if not q_distinct_stems:
+            return
+
+        # 1. Перевірка між підпунктами/положеннями всередині самого пункту (напр., п. 12.6 або п. 15.9)
+        subclauses: list[str] = []
+        for pt in authoritative_points:
+            subclauses.extend(_split_normative_subclauses(pt.text))
+
+        if len(subclauses) > 1:
+            measured_subs: list[tuple[set[tuple[Decimal, str]], set[str]]] = []
+            preamble_stems: set[str] = set()
+            for idx, sub in enumerate(subclauses):
+                sub_facts = extract_numeric_facts(sub, include_word_numerals=True)
+                sub_measured = {(f.value, f.unit) for f in sub_facts if f.unit is not None}
+                sub_stems = _extract_stems(sub, distinctive_only=True)
+                if not sub_measured:
+                    if idx == 0:
+                        preamble_stems |= sub_stems
+                    continue
+                measured_subs.append((sub_measured, sub_stems))
+
+            if len(measured_subs) > 1:
+                matching_overlaps: list[int] = []
+                competing_overlaps: list[int] = []
+                for i, (sub_measured, sub_stems) in enumerate(measured_subs):
+                    other_stems = set().union(
+                        *(s for j, (_, s) in enumerate(measured_subs) if j != i)
+                    )
+                    discriminative_stems = (sub_stems - preamble_stems - other_stems) or (
+                        sub_stems - preamble_stems
+                    )
+                    ov = len(q_distinct_stems & discriminative_stems)
+                    if (claim_value, claim_unit) in sub_measured:
+                        matching_overlaps.append(ov)
+                    else:
+                        competing_overlaps.append(ov)
+
+                if (
+                    matching_overlaps
+                    and competing_overlaps
+                    and max(matching_overlaps) == 0
+                    and max(competing_overlaps) >= 1
+                ):
+                    raise AIQuestionValidationError(
+                        f"Числова норма '{claim_raw}' у пункті {primary_point.number} стосується іншого положення, "
+                        "ніж те, про яке запитується."
+                    )
+
+        # 2. Перевірка між різними пунктами одного розділу з однаковим числом, але різним предметом регулювання
+        auth_ids = {pt.id for pt in authoritative_points}
+        auth_distinct_stems = _extract_stems(
+            "\n".join(pt.text for pt in authoritative_points), distinctive_only=True
+        )
+        if auth_distinct_stems and len(q_distinct_stems & auth_distinct_stems) == 0:
+            sibling_points = RulePoint.objects.filter(
+                section_id=primary_point.section_id,
+                is_active=True,
+            ).exclude(id__in=auth_ids)
+            for sib in sibling_points:
+                sib_pairs = {
+                    (f.value, f.unit)
+                    for f in extract_numeric_facts(sib.text, include_word_numerals=True)
+                    if f.unit is not None
+                }
+                if (claim_value, claim_unit) in sib_pairs:
+                    sib_stems = _extract_stems(sib.text, distinctive_only=True)
+                    if len(q_distinct_stems & sib_stems) >= 1:
+                        raise AIQuestionValidationError(
+                            f"Числова норма '{claim_raw}' взята зі змісту сусіднього пункту {sib.number}, "
+                            f"а не заявленого пункту {primary_point.number} ПДР."
+                        )
