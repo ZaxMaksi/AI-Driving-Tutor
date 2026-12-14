@@ -1341,3 +1341,213 @@ class GlobalDeadlineTests(APITestCase):
         self.assertIsNotNone(timeout_log)
         self.assertEqual(timeout_log.error_type, "AITimeoutError")
         self.assertGreaterEqual(timeout_log.duration_ms, 300)
+
+
+class InflightLockTests(APITestCase):
+    """Тести синхронізації ai_inflight з дедлайном, heartbeat та звільнення при помилках (Задача F)."""
+
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_user(
+            email="inflight_user@example.com",
+            password="StrongPassword123!",
+        )
+        self.other_user = User.objects.create_user(
+            email="inflight_other@example.com",
+            password="StrongPassword123!",
+        )
+        self.doc = RuleDocument.objects.create(
+            title="ПДР", document_number="1306", is_active=True, sha256="inflight-sha"
+        )
+        self.sec12 = RuleSection.objects.create(
+            document=self.doc, number=12, title="Швидкість руху", order=12
+        )
+        self.pt_12_4 = RulePoint.objects.create(
+            section=self.sec12,
+            number="12.4",
+            text="У населених пунктах рух транспортних засобів дозволяється із швидкістю не більше 50 км/год.",
+            order=1,
+        )
+        call_command("index_traffic_rules", provider="mock", verbosity=0)
+
+    def test_concurrent_duplicate_blocked_and_released_after_completion_or_exception(self):
+        """Поки запит триває, другий ідентичний запит блокується; після завершення чи винятку замок звільняється."""
+        import threading
+        from ai_tutor.exceptions import AIRateLimitError
+        from ai_tutor.providers import RequestDeadline
+        from ai_tutor.throttles import AIBudgetGuard
+
+        entered = threading.Event()
+        proceed = threading.Event()
+        duplicate_errors: list[Exception] = []
+        other_user_ok = False
+
+        def _first_request():
+            dl = RequestDeadline.start(timeout_seconds=5.0)
+            with AIBudgetGuard.guard_concurrency_and_dedup(
+                user=self.user,
+                action="consult",
+                payload_key="None:яка швидкість",
+                deadline=dl,
+            ):
+                entered.set()
+                proceed.wait(timeout=2.0)
+
+        t1 = threading.Thread(target=_first_request)
+        t1.start()
+        self.assertTrue(entered.wait(timeout=1.0))
+
+        # 1. Конкурентний дублікат того ж користувача блокується (429 AIRateLimitError)
+        try:
+            with AIBudgetGuard.guard_concurrency_and_dedup(
+                user=self.user,
+                action="consult",
+                payload_key="None:яка швидкість",
+            ):
+                pass
+        except AIRateLimitError as exc:
+            duplicate_errors.append(exc)
+        self.assertEqual(len(duplicate_errors), 1)
+
+        # 2. Інший користувач із тим самим запитом НЕ блокується
+        with AIBudgetGuard.guard_concurrency_and_dedup(
+            user=self.other_user,
+            action="consult",
+            payload_key="None:яка швидкість",
+        ):
+            other_user_ok = True
+        self.assertTrue(other_user_ok)
+
+        proceed.set()
+        t1.join(timeout=2.0)
+
+        # 3. Після завершення блокування звільнено; перевіряємо також звільнення після винятку
+        with self.assertRaises(RuntimeError):
+            with AIBudgetGuard.guard_concurrency_and_dedup(
+                user=self.user,
+                action="consult",
+                payload_key="None:яка швидкість",
+            ):
+                raise RuntimeError("boom")
+
+        reacquired = False
+        with AIBudgetGuard.guard_concurrency_and_dedup(
+            user=self.user,
+            action="consult",
+            payload_key="None:яка швидкість",
+        ):
+            reacquired = True
+        self.assertTrue(reacquired)
+
+    @override_settings(
+        AI_TIMEOUT_SECONDS=1.2,
+        AI_INFLIGHT_LEASE_SECONDS=0.14,
+        AI_INFLIGHT_GRACE_SECONDS=0.3,
+    )
+    def test_heartbeat_extends_inflight_ttl_for_long_running_request_and_prevents_eternal_lock(self):
+        """Для запиту, довшого за один lease-інтервал, heartbeat утримує блокування до завершення, а TTL скінченний."""
+        import threading
+        import time as _time
+        from ai_tutor.exceptions import AIRateLimitError
+        from ai_tutor.providers import RequestDeadline
+        from ai_tutor.throttles import AIBudgetGuard
+
+        entered = threading.Event()
+        finish = threading.Event()
+
+        def _long_request():
+            dl = RequestDeadline.start(timeout_seconds=1.2)
+            with AIBudgetGuard.guard_concurrency_and_dedup(
+                user=self.user,
+                action="generate_question",
+                payload_key=str(self.sec12.id),
+                deadline=dl,
+            ):
+                entered.set()
+                finish.wait(timeout=1.5)
+
+        worker = threading.Thread(target=_long_request)
+        worker.start()
+        self.assertTrue(entered.wait(timeout=1.0))
+
+        # Чекаємо більше ніж 2x початкового lease (0.14 с -> 0.34 с): без heartbeat замок би вже протух!
+        _time.sleep(0.34)
+        with self.assertRaises(AIRateLimitError):
+            with AIBudgetGuard.guard_concurrency_and_dedup(
+                user=self.user,
+                action="generate_question",
+                payload_key=str(self.sec12.id),
+            ):
+                pass
+
+        finish.set()
+        worker.join(timeout=2.0)
+
+        # Одразу після виходу блокування коректно знято
+        fp = AIBudgetGuard._make_fingerprint(self.user.id, "generate_question", str(self.sec12.id))
+        self.assertIsNone(cache.get(f"ai_inflight:{fp}"))
+
+    def test_owner_token_prevents_stale_request_from_deleting_newer_lock(self):
+        """Запізніле завершення старого запиту не може видалити блокування нового власника."""
+        from ai_tutor.throttles import _release_lock_if_owner
+
+        key = "ai_inflight:test_owner_safety"
+        cache.set(key, "new-owner-token", timeout=30)
+        released = _release_lock_if_owner(key, "stale-owner-token")
+        self.assertFalse(released)
+        self.assertEqual(cache.get(key), "new-owner-token")
+        self.assertTrue(_release_lock_if_owner(key, "new-owner-token"))
+        self.assertIsNone(cache.get(key))
+
+    @override_settings(AI_PROVIDER_MODE="gemini", GEMINI_API_KEY="fake-test-key")
+    @patch("ai_tutor.providers.get_gemini_client")
+    def test_inflight_lock_covers_verification_stage_in_generate_question(self, mock_client_func):
+        """Під час другого AI-виклику (_verify_generated_question_with_ai) ai_inflight все ще активний."""
+        from ai_tutor.exceptions import AIRateLimitError
+
+        gen_payload = json.dumps(
+            {
+                "text": "Яка максимальна швидкість руху дозволена у населених пунктах України?",
+                "explanation": "Згідно з п. 12.4 у населених пунктах дозволено не більше 50 км/год.",
+                "rule_point_number": "12.4",
+                "answers": [
+                    {"text": "Не більше 50 км/год", "is_correct": True},
+                    {"text": "Не більше 70 км/год", "is_correct": False},
+                    {"text": "Не більше 90 км/год", "is_correct": False},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        duplicate_blocked_during_verify = False
+        call_idx = 0
+
+        def _side_effect(*, model, **kwargs):
+            nonlocal call_idx, duplicate_blocked_during_verify
+            call_idx += 1
+            if call_idx == 1:
+                return AITutorAndRAGTests._mock_gemini_response(gen_payload, 140, 50)
+            # Ми всередині _verify_generated_question_with_ai: дублюючий запит має блокуватися через ai_inflight!
+            from ai_tutor.throttles import AIBudgetGuard
+
+            try:
+                with AIBudgetGuard.guard_concurrency_and_dedup(
+                    user=self.user,
+                    action="generate_question",
+                    payload_key=str(self.sec12.id),
+                ):
+                    pass
+            except AIRateLimitError:
+                duplicate_blocked_during_verify = True
+            return AITutorAndRAGTests._mock_gemini_response(
+                json.dumps({"is_supported": True, "reason": "Підтверджено п. 12.4 ПДР."}),
+                80,
+                20,
+            )
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = _side_effect
+        mock_client_func.return_value = mock_client
+
+        q = GeminiTutorService.generate_question(section_id=self.sec12.id, user=self.user)
+        self.assertIsNotNone(q.id)
+        self.assertTrue(duplicate_blocked_during_verify)

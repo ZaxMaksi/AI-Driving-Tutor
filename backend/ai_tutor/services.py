@@ -218,6 +218,7 @@ class GeminiTutorService:
                 action="generate_question",
                 payload_key=str(section_id),
                 dedup_repeat=False,
+                deadline=deadline,
             ):
                 ai_result = cls._execute_ai_call(
                     request_type=AIGenerationLog.RequestType.QUESTION_GENERATION,
@@ -387,65 +388,66 @@ class GeminiTutorService:
         )
 
         with bind_request_deadline() as deadline:
-            built_ctx: BuiltContext = ContextBuilder.build_explanation_context(
-                question, embedding_provider=embedding_provider
-            )
-            if built_ctx.reason == "embedding_timeout":
-                cls._record_non_llm_log(
-                    request_type=AIGenerationLog.RequestType.EXPLANATION,
-                    user=user,
-                    provider=ai_provider,
-                    status_code=AIGenerationLog.Status.TIMEOUT,
-                    is_successful=False,
-                    user_query=question.text,
-                    error_type="AITimeoutError",
-                    error_message="Перевищено загальний дедлайн AI-запиту під час пошуку контексту.",
-                    duration_ms=deadline.elapsed_ms(),
-                )
-                raise AITimeoutError("Перевищено загальний час очікування відповіді від сервісу ШІ.")
-
-            if not built_ctx.sufficient or not built_ctx.context_text:
-                msg = (
-                    "У доступному корпусі ПДР не вдалося знайти достатньої нормативної підстави "
-                    "для пояснення цього питання."
-                )
-                cls._record_non_llm_log(
-                    request_type=AIGenerationLog.RequestType.EXPLANATION,
-                    user=user,
-                    provider=ai_provider,
-                    status_code=AIGenerationLog.Status.INSUFFICIENT_CONTEXT,
-                    is_successful=True,
-                    user_query=question.text,
-                    response_text=msg,
-                    duration_ms=deadline.elapsed_ms(),
-                )
-                if return_meta:
-                    return {
-                        "explanation": msg,
-                        "citations": [],
-                        "sufficient_context": False,
-                        "is_mock": ai_provider.is_mock,
-                        "provider": ai_provider.provider_name,
-                        "model_name": getattr(ai_provider, "model_name", ""),
-                    }
-                return msg
-
-            correct_option = question.answers.filter(is_correct=True).first()
-            options_list = [opt.text for opt in question.answers.all()]
-            structured_prompt = PromptBuilder.build_explain_mistake_prompt(
-                context=built_ctx.context_text,
-                question_text=question.text,
-                options=options_list,
-                user_selected_text=selected_option.text,
-                correct_option_text=correct_option.text if correct_option else "Не вказано",
-            )
-
             with AIBudgetGuard.guard_concurrency_and_dedup(
                 user=user,
                 action="explain_mistake",
                 payload_key=f"{question_id}:{selected_option_id}",
                 dedup_repeat=False,
+                deadline=deadline,
             ):
+                built_ctx: BuiltContext = ContextBuilder.build_explanation_context(
+                    question, embedding_provider=embedding_provider
+                )
+                if built_ctx.reason == "embedding_timeout":
+                    cls._record_non_llm_log(
+                        request_type=AIGenerationLog.RequestType.EXPLANATION,
+                        user=user,
+                        provider=ai_provider,
+                        status_code=AIGenerationLog.Status.TIMEOUT,
+                        is_successful=False,
+                        user_query=question.text,
+                        error_type="AITimeoutError",
+                        error_message="Перевищено загальний дедлайн AI-запиту під час пошуку контексту.",
+                        duration_ms=deadline.elapsed_ms(),
+                    )
+                    raise AITimeoutError("Перевищено загальний час очікування відповіді від сервісу ШІ.")
+
+                if not built_ctx.sufficient or not built_ctx.context_text:
+                    msg = (
+                        "У доступному корпусі ПДР не вдалося знайти достатньої нормативної підстави "
+                        "для пояснення цього питання."
+                    )
+                    cls._record_non_llm_log(
+                        request_type=AIGenerationLog.RequestType.EXPLANATION,
+                        user=user,
+                        provider=ai_provider,
+                        status_code=AIGenerationLog.Status.INSUFFICIENT_CONTEXT,
+                        is_successful=True,
+                        user_query=question.text,
+                        response_text=msg,
+                        duration_ms=deadline.elapsed_ms(),
+                    )
+                    if return_meta:
+                        return {
+                            "explanation": msg,
+                            "citations": [],
+                            "sufficient_context": False,
+                            "is_mock": ai_provider.is_mock,
+                            "provider": ai_provider.provider_name,
+                            "model_name": getattr(ai_provider, "model_name", ""),
+                        }
+                    return msg
+
+                correct_option = question.answers.filter(is_correct=True).first()
+                options_list = [opt.text for opt in question.answers.all()]
+                structured_prompt = PromptBuilder.build_explain_mistake_prompt(
+                    context=built_ctx.context_text,
+                    question_text=question.text,
+                    options=options_list,
+                    user_selected_text=selected_option.text,
+                    correct_option_text=correct_option.text if correct_option else "Не вказано",
+                )
+
                 ai_result = cls._execute_ai_call(
                     request_type=AIGenerationLog.RequestType.EXPLANATION,
                     user=user,
@@ -518,82 +520,84 @@ class GeminiTutorService:
             user, AIGenerationLog.RequestType.CONSULTATION, is_mock=ai_provider.is_mock
         )
 
+        normalized_payload_query = " ".join(clean_query.lower().split())
         with bind_request_deadline() as deadline:
-            built_ctx = ContextBuilder.build_consultation_context(
-                query=clean_query,
-                section_id=section_id,
-                embedding_provider=embedding_provider,
-            )
-
-            if built_ctx.reason == "embedding_timeout":
-                cls._record_non_llm_log(
-                    request_type=AIGenerationLog.RequestType.CONSULTATION,
-                    user=user,
-                    provider=ai_provider,
-                    status_code=AIGenerationLog.Status.TIMEOUT,
-                    is_successful=False,
-                    user_query=clean_query,
-                    error_type="AITimeoutError",
-                    error_message="Перевищено загальний дедлайн AI-запиту під час векторного пошуку ПДР.",
-                    duration_ms=deadline.elapsed_ms(),
-                )
-                raise AITimeoutError("Перевищено загальний час очікування відповіді від сервісу ШІ.")
-
-            if built_ctx.reason == "embedding_error":
-                cls._record_non_llm_log(
-                    request_type=AIGenerationLog.RequestType.CONSULTATION,
-                    user=user,
-                    provider=ai_provider,
-                    status_code=AIGenerationLog.Status.PROVIDER_ERROR,
-                    is_successful=False,
-                    user_query=clean_query,
-                    error_type="EmbeddingProviderError",
-                    error_message="Помилка сервісу векторного пошуку ПДР.",
-                    duration_ms=deadline.elapsed_ms(),
-                )
-                raise AIProviderUnavailableError("Сервіс векторного пошуку ПДР тимчасово недоступний.")
-
-            if not built_ctx.sufficient or not built_ctx.context_text:
-                scope_note = "у вибраному розділі ПДР" if section_id else "у доступному корпусі ПДР України"
-                refusal = (
-                    f"У {scope_note} не знайдено достатньої нормативної підстави для відповіді на це запитання. "
-                    "Будь ласка, уточніть формулювання або перевірте інший розділ ПДР."
-                )
-                cls._record_non_llm_log(
-                    request_type=AIGenerationLog.RequestType.CONSULTATION,
-                    user=user,
-                    provider=ai_provider,
-                    status_code=AIGenerationLog.Status.INSUFFICIENT_CONTEXT,
-                    is_successful=True,
-                    user_query=clean_query,
-                    response_text=refusal,
-                    duration_ms=deadline.elapsed_ms(),
-                )
-                if return_meta:
-                    return {
-                        "answer": refusal,
-                        "citations": [],
-                        "sufficient_context": False,
-                        "retrieval_reason": built_ctx.reason,
-                        "is_mock": ai_provider.is_mock,
-                        "provider": ai_provider.provider_name,
-                        "model_name": getattr(ai_provider, "model_name", ""),
-                        "prompt_tokens": 0,
-                        "completion_tokens": 0,
-                    }
-                return refusal
-
-            structured_prompt = PromptBuilder.build_consultation_prompt(
-                user_query=clean_query,
-                context=built_ctx.context_text,
-            )
-
             with AIBudgetGuard.guard_concurrency_and_dedup(
                 user=user,
                 action="consult",
-                payload_key=f"{section_id}:{clean_query.lower()}",
+                payload_key=f"{section_id}:{normalized_payload_query}",
                 dedup_repeat=False,
+                deadline=deadline,
             ):
+                built_ctx = ContextBuilder.build_consultation_context(
+                    query=clean_query,
+                    section_id=section_id,
+                    embedding_provider=embedding_provider,
+                )
+
+                if built_ctx.reason == "embedding_timeout":
+                    cls._record_non_llm_log(
+                        request_type=AIGenerationLog.RequestType.CONSULTATION,
+                        user=user,
+                        provider=ai_provider,
+                        status_code=AIGenerationLog.Status.TIMEOUT,
+                        is_successful=False,
+                        user_query=clean_query,
+                        error_type="AITimeoutError",
+                        error_message="Перевищено загальний дедлайн AI-запиту під час векторного пошуку ПДР.",
+                        duration_ms=deadline.elapsed_ms(),
+                    )
+                    raise AITimeoutError("Перевищено загальний час очікування відповіді від сервісу ШІ.")
+
+                if built_ctx.reason == "embedding_error":
+                    cls._record_non_llm_log(
+                        request_type=AIGenerationLog.RequestType.CONSULTATION,
+                        user=user,
+                        provider=ai_provider,
+                        status_code=AIGenerationLog.Status.PROVIDER_ERROR,
+                        is_successful=False,
+                        user_query=clean_query,
+                        error_type="EmbeddingProviderError",
+                        error_message="Помилка сервісу векторного пошуку ПДР.",
+                        duration_ms=deadline.elapsed_ms(),
+                    )
+                    raise AIProviderUnavailableError("Сервіс векторного пошуку ПДР тимчасово недоступний.")
+
+                if not built_ctx.sufficient or not built_ctx.context_text:
+                    scope_note = "у вибраному розділі ПДР" if section_id else "у доступному корпусі ПДР України"
+                    refusal = (
+                        f"У {scope_note} не знайдено достатньої нормативної підстави для відповіді на це запитання. "
+                        "Будь ласка, уточніть формулювання або перевірте інший розділ ПДР."
+                    )
+                    cls._record_non_llm_log(
+                        request_type=AIGenerationLog.RequestType.CONSULTATION,
+                        user=user,
+                        provider=ai_provider,
+                        status_code=AIGenerationLog.Status.INSUFFICIENT_CONTEXT,
+                        is_successful=True,
+                        user_query=clean_query,
+                        response_text=refusal,
+                        duration_ms=deadline.elapsed_ms(),
+                    )
+                    if return_meta:
+                        return {
+                            "answer": refusal,
+                            "citations": [],
+                            "sufficient_context": False,
+                            "retrieval_reason": built_ctx.reason,
+                            "is_mock": ai_provider.is_mock,
+                            "provider": ai_provider.provider_name,
+                            "model_name": getattr(ai_provider, "model_name", ""),
+                            "prompt_tokens": 0,
+                            "completion_tokens": 0,
+                        }
+                    return refusal
+
+                structured_prompt = PromptBuilder.build_consultation_prompt(
+                    user_query=clean_query,
+                    context=built_ctx.context_text,
+                )
+
                 ai_result = cls._execute_ai_call(
                     request_type=AIGenerationLog.RequestType.CONSULTATION,
                     user=user,
