@@ -16,11 +16,8 @@ from ai_tutor.exceptions import (
 )
 from ai_tutor.models import AIGenerationLog
 from ai_tutor.prompts import (
-    CONSULTATION_PROMPT,
-    EXPLAIN_MISTAKE_PROMPT,
-    GENERATE_QUESTION_PROMPT,
+    PromptBuilder,
     SYSTEM_INSTRUCTION,
-    VERIFY_QUESTION_PROMPT,
 )
 from ai_tutor.providers import (
     AIResult,
@@ -181,10 +178,9 @@ class GeminiTutorService:
                 "Обраний розділ не містить нумерованих пунктів ПДР для прив'язки тестового питання."
             )
 
-        valid_points_str = ", ".join(built_ctx.valid_point_numbers)
-        prompt = GENERATE_QUESTION_PROMPT.format(
+        structured_prompt = PromptBuilder.build_generation_prompt(
             context=built_ctx.context_text,
-            valid_points_list=valid_points_str,
+            valid_point_numbers=built_ctx.valid_point_numbers,
         )
 
         from ai_tutor.validators import GeminiQuestionWireSchema
@@ -204,7 +200,8 @@ class GeminiTutorService:
                 retrieved_points=built_ctx.retrieved_metadata,
                 call_fn=lambda: ai_provider.generate_structured(
                     system_instruction=SYSTEM_INSTRUCTION,
-                    prompt=prompt,
+                    prompt=structured_prompt.rendered_prompt,
+                    contents_parts=structured_prompt.parts,
                     response_schema=GeminiQuestionWireSchema,
                     temperature=0.2,
                     allow_retry=True,
@@ -277,15 +274,15 @@ class GeminiTutorService:
     def _verify_generated_question_with_ai(cls, *, ai_provider: BaseAIProvider, validated, user) -> None:
         """Другий незалежний прохід перевірки питання строго за текстом знайденого пункту ПДР."""
         correct_ans = next(a.text for a in validated.parsed.answers if a.is_correct)
-        options_text = "\n".join(
-            f"- {a.text} ({'правильний' if a.is_correct else 'неправильний'})"
+        options_payload = [
+            {"text": a.text, "is_correct": a.is_correct}
             for a in validated.parsed.answers
-        )
+        ]
         point_context = f"Пункт {validated.rule_point.number}: {validated.rule_point.text}"
-        verify_prompt = VERIFY_QUESTION_PROMPT.format(
+        verify_prompt = PromptBuilder.build_verification_prompt(
             context=point_context,
             question_text=validated.parsed.text,
-            options_text=options_text,
+            options=options_payload,
             correct_answer=correct_ans,
             rule_point_number=validated.normalized_point_number,
             explanation=validated.parsed.explanation,
@@ -295,7 +292,8 @@ class GeminiTutorService:
         try:
             ver_res = ai_provider.generate_structured(
                 system_instruction=SYSTEM_INSTRUCTION,
-                prompt=verify_prompt,
+                prompt=verify_prompt.rendered_prompt,
+                contents_parts=verify_prompt.parts,
                 response_schema=GeminiVerificationWireSchema,
                 temperature=0.0,
                 allow_retry=True,
@@ -375,13 +373,13 @@ class GeminiTutorService:
             return msg
 
         correct_option = question.answers.filter(is_correct=True).first()
-        options_text = "\n".join([f"- {opt.text}" for opt in question.answers.all()])
-        prompt = EXPLAIN_MISTAKE_PROMPT.format(
+        options_list = [opt.text for opt in question.answers.all()]
+        structured_prompt = PromptBuilder.build_explain_mistake_prompt(
+            context=built_ctx.context_text,
             question_text=question.text,
-            options_text=options_text,
+            options=options_list,
             user_selected_text=selected_option.text,
             correct_option_text=correct_option.text if correct_option else "Не вказано",
-            context=built_ctx.context_text,
         )
 
         with AIBudgetGuard.guard_concurrency_and_dedup(
@@ -399,7 +397,8 @@ class GeminiTutorService:
                 retrieved_points=built_ctx.retrieved_metadata,
                 call_fn=lambda: ai_provider.generate_text(
                     system_instruction=SYSTEM_INSTRUCTION,
-                    prompt=prompt,
+                    prompt=structured_prompt.rendered_prompt,
+                    contents_parts=structured_prompt.parts,
                     temperature=0.3,
                 ),
             )
@@ -509,7 +508,7 @@ class GeminiTutorService:
                 }
             return refusal
 
-        prompt = CONSULTATION_PROMPT.format(
+        structured_prompt = PromptBuilder.build_consultation_prompt(
             user_query=clean_query,
             context=built_ctx.context_text,
         )
@@ -529,7 +528,8 @@ class GeminiTutorService:
                 retrieved_points=built_ctx.retrieved_metadata,
                 call_fn=lambda: ai_provider.generate_text(
                     system_instruction=SYSTEM_INSTRUCTION,
-                    prompt=prompt,
+                    prompt=structured_prompt.rendered_prompt,
+                    contents_parts=structured_prompt.parts,
                     temperature=0.3,
                 ),
             )

@@ -187,6 +187,7 @@ class BaseAIProvider(ABC):
         prompt: str,
         temperature: float = 0.3,
         max_output_tokens: int = 1200,
+        contents_parts: list[str] | None = None,
     ) -> AIResult:
         pass
 
@@ -199,6 +200,7 @@ class BaseAIProvider(ABC):
         response_schema: Any,
         temperature: float = 0.2,
         allow_retry: bool = True,
+        contents_parts: list[str] | None = None,
     ) -> AIResult:
         pass
 
@@ -308,6 +310,17 @@ class GeminiAIProvider(BaseAIProvider):
         assert last_exc is not None
         raise last_exc
 
+    @staticmethod
+    def _build_sdk_contents(prompt: str, contents_parts: list[str] | None) -> Any:
+        if contents_parts and len(contents_parts) > 1:
+            return [
+                types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=part) for part in contents_parts],
+                )
+            ]
+        return prompt
+
     def generate_text(
         self,
         *,
@@ -315,12 +328,15 @@ class GeminiAIProvider(BaseAIProvider):
         prompt: str,
         temperature: float = 0.3,
         max_output_tokens: int = 1200,
+        contents_parts: list[str] | None = None,
     ) -> AIResult:
+        sdk_contents = self._build_sdk_contents(prompt, contents_parts)
+
         def _build_call(model_name: str):
             client = get_gemini_client()
             return client.models.generate_content(
                 model=model_name,
-                contents=prompt,
+                contents=sdk_contents,
                 config={
                     "system_instruction": system_instruction,
                     "temperature": temperature,
@@ -342,12 +358,15 @@ class GeminiAIProvider(BaseAIProvider):
         response_schema: Any,
         temperature: float = 0.2,
         allow_retry: bool = False,
+        contents_parts: list[str] | None = None,
     ) -> AIResult:
+        sdk_contents = self._build_sdk_contents(prompt, contents_parts)
+
         def _build_call(model_name: str):
             client = get_gemini_client()
             return client.models.generate_content(
                 model=model_name,
-                contents=prompt,
+                contents=sdk_contents,
                 config={
                     "system_instruction": system_instruction,
                     "response_mime_type": "application/json",
@@ -534,6 +553,7 @@ class MockAIProvider(BaseAIProvider):
         prompt: str,
         temperature: float = 0.3,
         max_output_tokens: int = 1200,
+        contents_parts: list[str] | None = None,
     ) -> AIResult:
         context = self._extract_context_block(prompt)
         primary_cite = self._extract_primary_citation_phrase(context, prompt)
@@ -575,6 +595,7 @@ class MockAIProvider(BaseAIProvider):
         response_schema: Any,
         temperature: float = 0.2,
         allow_retry: bool = True,
+        contents_parts: list[str] | None = None,
     ) -> AIResult:
         context = self._extract_context_block(prompt)
         codes = self._extract_codes(context)

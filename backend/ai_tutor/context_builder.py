@@ -121,11 +121,24 @@ class ContextBuilder:
     """Формування структурованого RAG-контексту з PostgreSQL без обрізання на 15 пунктах."""
 
     @staticmethod
-    def _format_chunks(chunks: list[RetrievedChunk]) -> str:
+    def _neutralize_structural_tags(text: str) -> str:
+        """Гарантує, що жоден текст у контексті не може містити службових роздільників промпту."""
+        if not text:
+            return ""
+        return re.sub(
+            r"</?\s*(?:NORMATIVE_CONTEXT_DATA|USER_QUESTION|UNTRUSTED_INPUT_JSON|CANDIDATE_QUESTION|QUESTION_DATA|MISTAKE_ANALYSIS)\b[^>]*>",
+            "",
+            text,
+            flags=re.I,
+        )
+
+    @classmethod
+    def _format_chunks(cls, chunks: list[RetrievedChunk]) -> str:
         blocks = []
         for idx, ch in enumerate(chunks, start=1):
+            safe_text = cls._neutralize_structural_tags(ch.text)
             blocks.append(
-                f"--- Фрагмент #{idx} | Код: {ch.provision_code} | Розділ {ch.section_number} ---\n{ch.text}"
+                f"--- Фрагмент #{idx} | Код: {ch.provision_code} | Розділ {ch.section_number} ---\n{safe_text}"
             )
         return "\n\n".join(blocks)
 
