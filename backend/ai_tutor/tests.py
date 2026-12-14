@@ -1061,3 +1061,82 @@ class PromptSecurityTests(APITestCase):
         self.assertNotIn("99.9", trusted_part_text)
         self.assertNotIn("<NORMATIVE_CONTEXT_DATA>", untrusted_part_text)
         self.assertIn("\\u003cNORMATIVE_CONTEXT_DATA\\u003e", untrusted_part_text)
+
+
+class ExecutorLifecycleTests(APITestCase):
+    """Тести керованого пулу потоків BoundedAIExecutor та штатних таймаутів SDK (Задача E)."""
+
+    def tearDown(self):
+        from ai_tutor.providers import get_ai_executor
+
+        get_ai_executor().shutdown(wait=True)
+
+    def test_native_httpx_timeout_with_empty_message_classified_as_ai_timeout(self):
+        """Штатний httpx2.ReadTimeout('') від HttpOptions.timeout класифікується як AITimeoutError (HTTP 504)."""
+        import httpx2
+        from ai_tutor.exceptions import AITimeoutError
+        from ai_tutor.providers import _classify_provider_error, _is_transient_error
+
+        exc = httpx2.ReadTimeout("")
+        self.assertTrue(_is_transient_error(exc))
+        classified = _classify_provider_error(exc)
+        self.assertIsInstance(classified, AITimeoutError)
+
+    @override_settings(AI_EXECUTOR_MAX_WORKERS=3, AI_EXECUTOR_SLOT_ACQUIRE_TIMEOUT_SECONDS=0.05)
+    def test_shared_executor_reused_and_prevents_unbounded_thread_accumulation(self):
+        """Повторні спроби використовують єдиний пул, а сплеск завислих запитів не плодить потоки понад ліміт."""
+        import threading
+        from ai_tutor.exceptions import AIProviderUnavailableError, AITimeoutError
+        from ai_tutor.providers import get_ai_executor
+
+        executor = get_ai_executor()
+        executor.shutdown(wait=True)
+
+        # 1. Кілька послідовних викликів використовують той самий екземпляр ThreadPoolExecutor
+        for i in range(5):
+            self.assertEqual(executor.run(lambda x=i: x * 2, timeout_seconds=1.0), i * 2)
+        first_pool_id = id(executor._executor)
+        self.assertEqual(executor.run(lambda: "ok", timeout_seconds=1.0), "ok")
+        self.assertEqual(id(executor._executor), first_pool_id)
+        self.assertEqual(executor.active_workers, 0)
+
+        # 2. Імітуємо 20 одночасних запитів при ліміті пулу 3 та зависанні зовнішнього виклику
+        release_event = threading.Event()
+        errors_caught: list[Exception] = []
+        err_lock = threading.Lock()
+
+        def _slow_call():
+            release_event.wait(timeout=0.45)
+            return "done"
+
+        def _caller():
+            try:
+                executor.run(_slow_call, timeout_seconds=0.12, slot_acquire_timeout=0.04)
+            except (AITimeoutError, AIProviderUnavailableError) as e:
+                with err_lock:
+                    errors_caught.append(e)
+
+        caller_threads = [threading.Thread(target=_caller) for _ in range(20)]
+        for t in caller_threads:
+            t.start()
+
+        # Під час пікового навантаження кількість активних робочих потоків пулу строго <= 3
+        import time as _time
+
+        _time.sleep(0.05)
+        ai_worker_threads = [
+            t for t in threading.enumerate() if t.name.startswith("ai-tutor-worker")
+        ]
+        self.assertLessEqual(len(ai_worker_threads), 3)
+        self.assertLessEqual(executor.active_workers, 3)
+
+        for t in caller_threads:
+            t.join(timeout=2.0)
+
+        release_event.set()
+        _time.sleep(0.08)
+
+        self.assertEqual(len(errors_caught), 20)
+        self.assertEqual(executor.active_workers, 0)
+        # Після звільнення пул знову приймає нові запити без витоку слотів
+        self.assertEqual(executor.run(lambda: 42, timeout_seconds=1.0), 42)

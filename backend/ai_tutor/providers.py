@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import logging
 import math
 import random
 import re
+import threading
 import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
@@ -15,7 +17,7 @@ from typing import Any
 from django.conf import settings
 from google.genai import types
 
-from ai_tutor.client import get_gemini_client
+from ai_tutor.client import close_gemini_clients, get_gemini_client
 from ai_tutor.exceptions import (
     AIInvalidResponseError,
     AIProviderUnavailableError,
@@ -58,9 +60,31 @@ def _l2_normalize(vec: list[float]) -> list[float]:
     return [v / norm for v in vec]
 
 
+def _is_sdk_timeout_exception(exc: Exception) -> bool:
+    if isinstance(exc, (AITimeoutError, FuturesTimeoutError, TimeoutError)):
+        return True
+    type_name = type(exc).__name__.lower()
+    if "timeout" in type_name:
+        return True
+    for base in type(exc).__mro__:
+        if "timeout" in base.__name__.lower():
+            return True
+    return False
+
+
+def _is_sdk_transport_exception(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, OSError)):
+        return True
+    for base in type(exc).__mro__:
+        bname = base.__name__.lower()
+        if bname in {"transporterror", "connecterror", "networkerror", "protocolerror"}:
+            return True
+    return False
+
+
 def _is_transient_error(exc: Exception) -> bool:
     """Визначає, чи є помилка тимчасовою (вартою обмеженого retry або fallback на іншу модель)."""
-    if isinstance(exc, (AITimeoutError, FuturesTimeoutError, TimeoutError, ConnectionError, OSError)):
+    if _is_sdk_timeout_exception(exc) or _is_sdk_transport_exception(exc):
         return True
     type_name = type(exc).__name__.lower()
     msg = str(exc).lower()
@@ -111,9 +135,9 @@ def _classify_provider_error(exc: Exception) -> Exception:
         ),
     ):
         return exc
-    if isinstance(exc, (FuturesTimeoutError, TimeoutError)):
+    if _is_sdk_timeout_exception(exc):
         return AITimeoutError()
-    if isinstance(exc, (ConnectionError, OSError)):
+    if _is_sdk_transport_exception(exc):
         return AIProviderUnavailableError("Зовнішній сервіс ШІ тимчасово недоступний.")
     type_name = type(exc).__name__.lower()
     msg = str(exc).lower()
@@ -137,31 +161,149 @@ def _classify_provider_error(exc: Exception) -> Exception:
     return AIProviderUnavailableError("Зовнішній сервіс ШІ тимчасово недоступний.")
 
 
+class BoundedAIExecutor:
+    """
+    Керований пул потоків для зовнішніх AI-викликів із жорстким обмеженням паралелізму.
+    На відміну від створення ThreadPoolExecutor на кожну спробу:
+    - використовує єдиний пул із контрольованим життєвим циклом;
+    - обмежує реальну кількість одночасно зайнятих потоків семафором (слот звільняється ЛИШЕ
+      після фактичного завершення робочого потоку, а не після Future.cancel());
+    - миттєво відхиляє надлишкові запити при вичерпанні слотів без накопичення завислих потоків.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._executor: ThreadPoolExecutor | None = None
+        self._slots: threading.BoundedSemaphore | None = None
+        self._configured_workers: int = 0
+        self._in_flight: int = 0
+
+    def _desired_max_workers(self) -> int:
+        return max(1, int(getattr(settings, "AI_EXECUTOR_MAX_WORKERS", 16)))
+
+    def _ensure_pool(self) -> tuple[ThreadPoolExecutor, threading.BoundedSemaphore, int]:
+        desired = self._desired_max_workers()
+        old_executor: ThreadPoolExecutor | None = None
+        with self._lock:
+            if self._executor is None or (self._configured_workers != desired and self._in_flight == 0):
+                old_executor = self._executor
+                self._executor = ThreadPoolExecutor(
+                    max_workers=desired,
+                    thread_name_prefix="ai-tutor-worker",
+                )
+                self._slots = threading.BoundedSemaphore(desired)
+                self._configured_workers = desired
+            assert self._executor is not None and self._slots is not None
+            pool, slots, workers = self._executor, self._slots, self._configured_workers
+
+        if old_executor is not None:
+            old_executor.shutdown(wait=False, cancel_futures=True)
+        return pool, slots, workers
+
+    @property
+    def active_workers(self) -> int:
+        with self._lock:
+            return self._in_flight
+
+    @property
+    def max_workers(self) -> int:
+        with self._lock:
+            return self._configured_workers or self._desired_max_workers()
+
+    def run(
+        self,
+        fn,
+        *,
+        timeout_seconds: float,
+        slot_acquire_timeout: float | None = None,
+    ):
+        effective_timeout = max(0.005, float(timeout_seconds))
+        pool, slots, _ = self._ensure_pool()
+
+        configured_acquire = float(
+            slot_acquire_timeout
+            if slot_acquire_timeout is not None
+            else getattr(settings, "AI_EXECUTOR_SLOT_ACQUIRE_TIMEOUT_SECONDS", 0.5)
+        )
+        acquire_budget = min(effective_timeout, max(0.005, configured_acquire))
+
+        acquire_started = time.monotonic()
+        if not slots.acquire(timeout=acquire_budget):
+            if acquire_budget >= effective_timeout:
+                raise AITimeoutError("Перевищено час очікування виконання AI-запиту.")
+            raise AIProviderUnavailableError(
+                "Сервіс ШІ тимчасово перевантажений паралельними запитами. Спробуйте пізніше."
+            )
+
+        with self._lock:
+            self._in_flight += 1
+
+        def _worker():
+            try:
+                return fn()
+            finally:
+                with self._lock:
+                    self._in_flight = max(0, self._in_flight - 1)
+                slots.release()
+
+        try:
+            future = pool.submit(_worker)
+        except Exception:
+            with self._lock:
+                self._in_flight = max(0, self._in_flight - 1)
+            slots.release()
+            raise
+
+        remaining_timeout = max(0.001, effective_timeout - (time.monotonic() - acquire_started))
+        try:
+            return future.result(timeout=remaining_timeout)
+        except FuturesTimeoutError as exc:
+            # Якщо завдання ще не встигло стартувати і реально скасувалося в черзі — звільняємо слот тут;
+            # якщо ж потік уже виконується (cancel() == False), слот утримується до фактичного виходу з _worker.
+            if future.cancel():
+                with self._lock:
+                    self._in_flight = max(0, self._in_flight - 1)
+                slots.release()
+            raise AITimeoutError() from exc
+
+    def shutdown(self, wait: bool = False) -> None:
+        with self._lock:
+            executor = self._executor
+            self._executor = None
+            self._slots = None
+            self._configured_workers = 0
+        if executor is not None:
+            executor.shutdown(wait=wait, cancel_futures=True)
+
+
+_ai_executor = BoundedAIExecutor()
+atexit.register(_ai_executor.shutdown, False)
+atexit.register(close_gemini_clients)
+
+
+def get_ai_executor() -> BoundedAIExecutor:
+    return _ai_executor
+
+
 def _execute_with_timeout_and_retries(
     fn,
     timeout_seconds: float,
     max_retries: int,
     allow_retry: bool = True,
 ):
-    """Виконує зовнішній виклик з таймаутом та експоненційним backoff + jitter."""
+    """Виконує зовнішній виклик через керований пул із таймаутом та експоненційним backoff + jitter."""
     attempts = (max_retries + 1) if allow_retry else 1
     last_exc: Exception | None = None
 
     for attempt in range(attempts):
-        executor = ThreadPoolExecutor(max_workers=1)
         try:
-            future = executor.submit(fn)
-            result = future.result(timeout=timeout_seconds)
-            executor.shutdown(wait=False, cancel_futures=False)
-            return result
-        except FuturesTimeoutError as exc:
-            executor.shutdown(wait=False, cancel_futures=True)
-            last_exc = AITimeoutError()
+            return _ai_executor.run(fn, timeout_seconds=timeout_seconds)
+        except AITimeoutError as exc:
+            last_exc = exc
             is_retryable = allow_retry and attempt < attempts - 1
             if not is_retryable:
-                raise last_exc from exc
+                raise
         except Exception as exc:
-            executor.shutdown(wait=False, cancel_futures=False)
             last_exc = exc
             if not allow_retry or attempt >= attempts - 1 or not _is_transient_error(exc):
                 raise _classify_provider_error(exc) from exc
